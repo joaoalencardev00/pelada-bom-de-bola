@@ -1,0 +1,544 @@
+'use client'
+
+import { useRouter } from 'next/navigation'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArrowLeftRight,
+  ArrowRight,
+  Check,
+  Minus,
+  Plus,
+  Shuffle,
+  Trophy,
+  UserPlus,
+  UsersRound,
+} from 'lucide-react'
+import { FlowHeader } from '@/components/match/flow-header'
+import { PeladaDrawStep } from '@/components/pelada/pelada-draw-step'
+import { PlayerFormSheet } from '@/components/roster/player-form-sheet'
+import { EmptyState } from '@/components/ui/empty-state'
+import { PageLoading } from '@/components/ui/page-loading'
+import { StarRating } from '@/components/ui/star-rating'
+import { StickyFooter } from '@/components/ui/sticky-footer'
+import { displayName, plural } from '@/lib/format'
+import {
+  defaultTeamName,
+  draftTeamStrength,
+  drawDraftTeams,
+  MAX_PELADA_TEAMS,
+  MIN_PELADA_TEAMS,
+  type DraftDraw,
+  type DraftTeam,
+} from '@/lib/pelada'
+import { useStats } from '@/lib/store'
+import { POSICAO_SIGLA, playerNivel } from '@/lib/types'
+import { cn } from '@/lib/utils'
+
+type CreateStep = 'pelada' | 'players' | 'sorteio' | 'teams'
+
+const STEP_INDEX: Record<CreateStep, number> = { pelada: 1, players: 2, sorteio: 3, teams: 4 }
+const STEP_LABELS = ['Pelada', 'Jogadores', 'Sorteio', 'Times'] as const
+
+const PELADA_RULES = [
+  'O time que vence continua em campo e recebe o próximo da fila.',
+  'Quem perde vai para o fim da fila e espera a vez.',
+  'Em empate, os dois saem e os próximos da fila entram.',
+  'Sem número fixo de jogos: a pelada vai até você encerrar.',
+]
+
+export function PeladaCreateView() {
+  const router = useRouter()
+  const { hydrated, players, confirmedIds, addPlayer, createPelada, isAdmin } = useStats()
+  const [step, setStep] = useState<CreateStep>('pelada')
+  const [name, setName] = useState('')
+  const [teamCount, setTeamCount] = useState(4)
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [draftTeams, setDraftTeams] = useState<DraftTeam[] | null>(null)
+  const [draw, setDraw] = useState<DraftDraw | null>(null)
+  const [addOpen, setAddOpen] = useState(false)
+  const preselectedRef = useRef(false)
+
+  // Quem confirmou presença já entra pré-selecionado ao criar a pelada.
+  useEffect(() => {
+    if (!hydrated || preselectedRef.current) return
+    preselectedRef.current = true
+    const rosterIds = new Set(players.map((player) => player.id))
+    setSelectedIds(confirmedIds.filter((id) => rosterIds.has(id)))
+  }, [hydrated, players, confirmedIds])
+
+  const roster = useMemo(
+    () =>
+      [...players].sort((a, b) =>
+        displayName(a).localeCompare(displayName(b), 'pt-BR', { sensitivity: 'base' }),
+      ),
+    [players],
+  )
+
+  const selectedPlayers = useMemo(
+    () =>
+      players
+        .filter((player) => selectedIds.includes(player.id))
+        .map((player) => ({
+          id: player.id,
+          name: displayName(player),
+          posicao: player.posicao,
+          nivel: playerNivel(player),
+        })),
+    [players, selectedIds],
+  )
+
+  if (!hydrated) return <PageLoading />
+
+  const canContinueName = name.trim().length > 0
+  const canBuildTeams = selectedPlayers.length >= teamCount
+  const hasPositions = selectedPlayers.some((player) => player.posicao)
+  const perTeamMin = canBuildTeams ? Math.floor(selectedPlayers.length / teamCount) : 0
+  const perTeamMax = canBuildTeams ? Math.ceil(selectedPlayers.length / teamCount) : 0
+
+  const teamNames = draftTeams?.map((team, index) => team.name.trim() || defaultTeamName(index)) ?? []
+  const hasEmptyTeam = draftTeams?.some((team) => team.roster.length === 0) ?? false
+  const hasDuplicateNames =
+    teamNames.length > 0 &&
+    new Set(teamNames.map((value) => value.toLocaleLowerCase('pt-BR'))).size !== teamNames.length
+  const canCreate = draftTeams != null && !hasEmptyTeam && !hasDuplicateNames
+  const firstPair =
+    draftTeams && draftTeams.length >= 2
+      ? `${draftTeams[0].name.trim() || defaultTeamName(0)} x ${draftTeams[1].name.trim() || defaultTeamName(1)}`
+      : ''
+  const createHint = hasEmptyTeam
+    ? 'Todos os times precisam de pelo menos 1 jogador.'
+    : hasDuplicateNames
+      ? 'Use nomes diferentes para cada time.'
+      : ''
+
+  function goBack() {
+    if (step === 'pelada') {
+      router.push('/peladas')
+      return
+    }
+    if (step === 'players') {
+      setStep('pelada')
+      return
+    }
+    if (step === 'sorteio') {
+      setStep('players')
+      return
+    }
+    if (draftTeams) {
+      setDraw({
+        teams: draftTeams,
+        order: draftTeams.flatMap((team, teamIndex) =>
+          team.roster.map((member) => ({ playerId: member.id, playerName: member.name, teamIndex })),
+        ),
+      })
+    }
+    setStep('sorteio')
+  }
+
+  const backLabel =
+    step === 'pelada'
+      ? 'Voltar às peladas'
+      : step === 'players'
+        ? 'Voltar para a pelada'
+        : step === 'sorteio'
+          ? 'Voltar para os jogadores'
+          : 'Voltar para o sorteio'
+
+  function toggleSelected(playerId: string) {
+    setSelectedIds((prev) => (prev.includes(playerId) ? prev.filter((id) => id !== playerId) : [...prev, playerId]))
+  }
+
+  function startDraw() {
+    if (!canBuildTeams) return
+    const next = drawDraftTeams(selectedPlayers, teamCount)
+    setDraftTeams(next.teams)
+    setDraw(next)
+    setStep('sorteio')
+  }
+
+  function redraw() {
+    if (!canBuildTeams) return
+    const next = drawDraftTeams(selectedPlayers, teamCount, draftTeams ?? undefined)
+    setDraftTeams(next.teams)
+    setDraw(next)
+    setStep('sorteio')
+  }
+
+  function moveToNextTeam(playerId: string) {
+    setDraftTeams((prev) => {
+      if (!prev || prev.length === 0) return prev
+      const fromIndex = prev.findIndex((team) => team.roster.some((member) => member.id === playerId))
+      if (fromIndex < 0) return prev
+      const member = prev[fromIndex].roster.find((item) => item.id === playerId)!
+      const toIndex = (fromIndex + 1) % prev.length
+      return prev.map((team, index) => {
+        if (index === fromIndex) return { ...team, roster: team.roster.filter((item) => item.id !== playerId) }
+        if (index === toIndex) return { ...team, roster: [...team.roster, member] }
+        return team
+      })
+    })
+  }
+
+  function renameDraftTeam(key: string, value: string) {
+    setDraftTeams((prev) =>
+      prev ? prev.map((team) => (team.key === key ? { ...team, name: value } : team)) : prev,
+    )
+  }
+
+  function handleCreate() {
+    if (!draftTeams || !canCreate) return
+    const created = createPelada({
+      name: name.trim(),
+      teams: draftTeams.map((team, index) => ({
+        name: team.name.trim() || defaultTeamName(index),
+        roster: team.roster.map((member) => ({ id: member.id, name: member.name })),
+      })),
+    })
+    if (created) router.push(`/peladas/${created.id}`)
+  }
+
+  return (
+    <main className="min-h-dvh">
+      <div className="mx-auto w-full max-w-[720px] px-5">
+        <FlowHeader
+          step={STEP_INDEX[step]}
+          steps={STEP_LABELS}
+          stepsLabel="Etapas da pelada"
+          onBack={goBack}
+          backLabel={backLabel}
+        />
+
+        {step === 'pelada' ? (
+          <div className="pb-36">
+            <h1 className="mt-3 text-[27px] font-extrabold leading-[1.1] tracking-[-0.025em] text-balance text-navy">
+              Como vai ser a pelada?
+            </h1>
+            <p className="mt-2 max-w-[44ch] text-[14.5px] leading-relaxed text-subtle">
+              Dê um nome, escolha quantos times entram em campo e convoque quem vai jogar.
+            </p>
+
+            <label
+              htmlFor="pelada-name"
+              className="mt-6 block text-[11px] font-bold uppercase tracking-[0.18em] text-subtle"
+            >
+              Nome da pelada
+            </label>
+            <input
+              id="pelada-name"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+              maxLength={40}
+              autoComplete="off"
+              placeholder="Ex.: Pelada de quinta"
+              className="mt-2 h-14 w-full rounded-2xl bg-card px-4 text-[16px] font-bold text-navy shadow-card ring-1 ring-border outline-none transition placeholder:font-semibold placeholder:text-subtle/60 focus:ring-2 focus:ring-brand"
+            />
+
+            <div className="mt-5 flex items-center justify-between gap-3 rounded-[24px] bg-card p-4 shadow-card sm:p-5">
+              <div className="min-w-0">
+                <p id="team-count-label" className="text-[11px] font-bold uppercase tracking-[0.18em] text-subtle">
+                  Times
+                </p>
+                <p className="mt-1 text-[13px] leading-snug text-subtle">
+                  {plural(teamCount, 'time', 'times')} · quem ganha fica
+                </p>
+              </div>
+              <div role="group" aria-labelledby="team-count-label" className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setTeamCount((value) => Math.max(MIN_PELADA_TEAMS, value - 1))}
+                  disabled={teamCount <= MIN_PELADA_TEAMS}
+                  aria-label="Diminuir número de times"
+                  className="grid size-12 place-items-center rounded-full bg-muted text-ink transition hover:bg-sky active:scale-95 disabled:pointer-events-none disabled:opacity-35"
+                >
+                  <Minus className="size-5" aria-hidden="true" />
+                </button>
+                <output
+                  aria-live="polite"
+                  className="w-9 text-center text-[24px] font-extrabold tabular-nums text-navy"
+                >
+                  {teamCount}
+                </output>
+                <button
+                  type="button"
+                  onClick={() => setTeamCount((value) => Math.min(MAX_PELADA_TEAMS, value + 1))}
+                  disabled={teamCount >= MAX_PELADA_TEAMS}
+                  aria-label="Aumentar número de times"
+                  className="grid size-12 place-items-center rounded-full bg-muted text-ink transition hover:bg-sky active:scale-95 disabled:pointer-events-none disabled:opacity-35"
+                >
+                  <Plus className="size-5" aria-hidden="true" />
+                </button>
+              </div>
+            </div>
+
+            <section
+              aria-label="Regra da pelada"
+              className="mt-5 rounded-[24px] bg-sky/50 p-4 ring-1 ring-brand/15 sm:p-5"
+            >
+              <p className="text-[10.5px] font-bold uppercase tracking-[0.18em] text-brand">Regra da pelada</p>
+              <p className="mt-1.5 text-[17px] font-extrabold leading-tight text-navy">Quem ganha fica</p>
+              <ul className="mt-3 flex flex-col gap-1.5">
+                {PELADA_RULES.map((rule) => (
+                  <li key={rule} className="flex gap-2 text-[13px] leading-snug text-subtle">
+                    <span aria-hidden="true" className="mt-1.5 size-1.5 shrink-0 rounded-full bg-brand" />
+                    <span>{rule}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+
+            <StickyFooter>
+              {!canContinueName ? (
+                <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
+                  Dê um nome à pelada para continuar.
+                </p>
+              ) : null}
+              <button
+                type="button"
+                disabled={!canContinueName}
+                onClick={() => setStep('players')}
+                className="gradient-primary flex h-14 w-full items-center justify-center gap-2 rounded-2xl text-[15.5px] font-bold text-white shadow-soft transition hover:brightness-110 active:scale-[0.99] disabled:pointer-events-none disabled:opacity-40"
+              >
+                Escolher jogadores
+                <ArrowRight className="size-[18px]" aria-hidden="true" />
+              </button>
+            </StickyFooter>
+          </div>
+        ) : null}
+
+        {step === 'players' ? (
+          <div className="pb-36">
+            <h1 className="mt-3 text-[27px] font-extrabold leading-[1.1] tracking-[-0.025em] text-balance text-navy">
+              Quem vai jogar a pelada?
+            </h1>
+            <p className="mt-2 max-w-[44ch] text-[14.5px] leading-relaxed text-subtle">
+              Toque em quem vai entrar em campo. O sorteio divide todo mundo entre os{' '}
+              {plural(teamCount, 'time', 'times')} equilibrando pelo nível de cada jogador.
+              {confirmedIds.length > 0 ? ' Quem confirmou presença já entrou selecionado.' : ''}
+            </p>
+
+            <div className="mt-6 flex items-center justify-between gap-3">
+              <span className="text-[11px] font-bold uppercase tracking-[0.18em] text-subtle">Jogadores</span>
+              <span
+                aria-live="polite"
+                className={cn(
+                  'rounded-full px-3 py-1.5 text-[12px] font-bold tabular-nums transition-colors',
+                  selectedPlayers.length > 0 ? 'bg-sky text-brand' : 'bg-muted text-subtle',
+                )}
+              >
+                {plural(selectedPlayers.length, 'selecionado', 'selecionados')}
+              </span>
+            </div>
+
+            {roster.length === 0 ? (
+              <div className="mt-3 rounded-[28px] bg-card shadow-card">
+                <EmptyState
+                  icon={<UsersRound className="size-6" strokeWidth={1.9} />}
+                  title="Elenco vazio"
+                  description="Cadastre o primeiro jogador para montar os times da pelada."
+                />
+              </div>
+            ) : (
+              <ul className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                {roster.map((player) => {
+                  const active = selectedIds.includes(player.id)
+                  return (
+                    <li key={player.id}>
+                      <button
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => toggleSelected(player.id)}
+                        className={cn(
+                          'flex h-13 w-full items-center gap-2.5 rounded-2xl px-3.5 text-left text-[14.5px] font-bold transition active:scale-[0.98]',
+                          active
+                            ? 'gradient-primary text-white shadow-card'
+                            : 'bg-card text-ink shadow-card ring-1 ring-border/70 hover:bg-sky/60',
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'grid size-5 shrink-0 place-items-center rounded-full border-2 transition-colors',
+                            active ? 'border-white bg-white text-brand' : 'border-border text-transparent',
+                          )}
+                          aria-hidden="true"
+                        >
+                          <Check className="size-3" strokeWidth={3.5} />
+                        </span>
+                        <span className="truncate">{displayName(player)}</span>
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                if (!isAdmin) {
+                  router.push('/admin?voltar=/peladas/novo')
+                  return
+                }
+                setAddOpen(true)
+              }}
+              className="mt-3 flex h-13 w-full items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-brand/30 text-[14px] font-bold text-brand transition hover:border-brand/60 hover:bg-sky/50 active:scale-[0.99]"
+            >
+              <UserPlus className="size-[18px]" aria-hidden="true" />
+              {isAdmin ? 'Adicionar novo jogador' : 'Adicionar novo jogador (só admin)'}
+            </button>
+
+            <StickyFooter>
+              {!canBuildTeams ? (
+                <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
+                  Selecione pelo menos {plural(teamCount, 'jogador', 'jogadores')} para formar{' '}
+                  {plural(teamCount, 'time', 'times')}.
+                </p>
+              ) : (
+                <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
+                  {perTeamMin === perTeamMax
+                    ? `${plural(perTeamMin, 'jogador', 'jogadores')} por time`
+                    : `Times de ${perTeamMin} a ${perTeamMax} jogadores`}
+                  {hasPositions ? ' · sorteio por posição e estrelas' : ' · sorteio equilibrado pelas estrelas'}
+                </p>
+              )}
+              <button
+                type="button"
+                disabled={!canBuildTeams}
+                onClick={startDraw}
+                className="gradient-primary flex h-14 w-full items-center justify-center gap-2 rounded-2xl text-[15.5px] font-bold text-white shadow-soft transition hover:brightness-110 active:scale-[0.99] disabled:pointer-events-none disabled:opacity-40"
+              >
+                <Shuffle className="size-[18px]" aria-hidden="true" />
+                Sortear times
+              </button>
+            </StickyFooter>
+
+            <PlayerFormSheet
+              open={addOpen}
+              onClose={() => setAddOpen(false)}
+              onSubmit={(input) => {
+                const created = addPlayer(input)
+                toggleSelected(created.id)
+                setAddOpen(false)
+              }}
+            />
+          </div>
+        ) : null}
+
+        {step === 'sorteio' && draw ? (
+          <PeladaDrawStep
+            teams={draw.teams}
+            order={draw.order}
+            onRedraw={redraw}
+            onConfirm={() => setStep('teams')}
+          />
+        ) : null}
+
+        {step === 'teams' && draftTeams ? (
+          <div className="pb-36">
+            <h1 className="mt-3 text-[27px] font-extrabold leading-[1.1] tracking-[-0.025em] text-balance text-navy">
+              Confira os times
+            </h1>
+            <p className="mt-2 max-w-[46ch] text-[14.5px] leading-relaxed text-subtle">
+              Edite os nomes ou toque em um jogador para passá-lo para o próximo time. Refazer o sorteio redistribui as
+              posições de linha; os goleiros continuam fixos.
+            </p>
+
+            <div className="mt-6 flex items-center justify-between gap-3 text-[11px] font-bold uppercase tracking-[0.16em] text-subtle">
+              <span>{plural(selectedPlayers.length, 'jogador convocado', 'jogadores convocados')}</span>
+              <button
+                type="button"
+                onClick={redraw}
+                className="inline-flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-[0.16em] text-brand transition hover:brightness-110 active:scale-95"
+              >
+                <Shuffle className="size-3.5" aria-hidden="true" />
+                Sortear de novo
+              </button>
+            </div>
+
+            <div className="mt-3 grid gap-3 sm:grid-cols-2">
+              {draftTeams.map((team, index) => {
+                const isA = index % 2 === 0
+                const nextIndex = (index + 1) % draftTeams.length
+                const nextName = draftTeams[nextIndex]?.name.trim() || defaultTeamName(nextIndex)
+                const label = team.name.trim() || defaultTeamName(index)
+                return (
+                  <section
+                    key={team.key}
+                    aria-label={`${label} — jogadores do time`}
+                    className="overflow-hidden rounded-[26px] bg-card shadow-card"
+                  >
+                    <div className={cn('px-4 pb-4 pt-3.5 sm:px-5', isA ? 'gradient-team-a' : 'gradient-team-b')}>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[10.5px] font-bold uppercase tracking-[0.18em] text-white/65">
+                          Time {index + 1}
+                        </span>
+                        <span className="flex items-center gap-1.5">
+                          <span className="rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] font-bold tabular-nums text-white">
+                            Força {draftTeamStrength(team.roster)}
+                          </span>
+                          <span className="rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] font-bold tabular-nums text-white">
+                            {plural(team.roster.length, 'jogador', 'jogadores')}
+                          </span>
+                        </span>
+                      </div>
+                      <div className="mt-2 flex items-center gap-2">
+                        <input
+                          value={team.name}
+                          onChange={(event) => renameDraftTeam(team.key, event.target.value)}
+                          maxLength={18}
+                          aria-label={`Nome do time ${index + 1}`}
+                          placeholder={defaultTeamName(index)}
+                          autoComplete="off"
+                          className="min-w-0 flex-1 rounded-lg border-b border-white/30 bg-transparent pb-1 text-[18px] font-extrabold text-white outline-none transition placeholder:text-white/45 focus:border-white"
+                        />
+                      </div>
+                    </div>
+                    <ul className="divide-y divide-border">
+                      {team.roster.map((member) => (
+                        <li key={member.id}>
+                          <button
+                            type="button"
+                            onClick={() => moveToNextTeam(member.id)}
+                            aria-label={`Passar ${member.name} para o ${nextName}`}
+                            className="flex w-full items-center justify-between gap-2 px-4 py-2.5 text-left transition hover:bg-sky/40 active:bg-sky/70 sm:px-5"
+                          >
+                            <span className="truncate text-[14px] font-semibold text-ink">{member.name}</span>
+                            <StarRating size="sm" value={playerNivel(member)} label={member.name} className="shrink-0" />
+                            {member.posicao ? (
+                              <span className="ml-auto shrink-0 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.06em] text-subtle">
+                                {POSICAO_SIGLA[member.posicao]}
+                              </span>
+                            ) : null}
+                            <ArrowLeftRight className="size-4 shrink-0 text-subtle/70" aria-hidden="true" />
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </section>
+                )
+              })}
+            </div>
+
+            <StickyFooter>
+              {createHint ? (
+                <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">{createHint}</p>
+              ) : (
+                <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
+                  Começam em campo: {firstPair}
+                </p>
+              )}
+              <button
+                type="button"
+                disabled={!canCreate}
+                onClick={handleCreate}
+                className="gradient-primary flex h-14 w-full items-center justify-center gap-2 rounded-2xl text-[15.5px] font-bold text-white shadow-soft transition hover:brightness-110 active:scale-[0.99] disabled:pointer-events-none disabled:opacity-40"
+              >
+                <Trophy className="size-[18px]" aria-hidden="true" />
+                Criar pelada
+              </button>
+            </StickyFooter>
+          </div>
+        ) : null}
+      </div>
+    </main>
+  )
+}
