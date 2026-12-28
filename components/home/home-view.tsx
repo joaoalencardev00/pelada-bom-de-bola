@@ -4,7 +4,7 @@ import Image from 'next/image'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useMemo, useState } from 'react'
-import { CalendarCheck2, CalendarDays, ChevronRight, Lock, Medal, Play, Plus, ShieldCheck } from 'lucide-react'
+import { CalendarCheck2, CalendarDays, ChevronRight, Lock, Medal, Play, Plus, ShieldCheck, UserRound } from 'lucide-react'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { EmptyState } from '@/components/ui/empty-state'
 import { SectionLabel } from '@/components/ui/section-label'
@@ -16,7 +16,7 @@ import { RecentMatchRow } from './recent-matches'
 import { RecordsCard } from './records-card'
 
 export function HomeView() {
-  const { hydrated, players, matches, ongoing, confirmedIds, startSetup, isAdmin, serverMode, syncStatus } =
+  const { hydrated, players, matches, ongoing, confirmedIds, absentIds, startSetup, isAdmin, serverMode, syncStatus } =
     useStats()
   const router = useRouter()
   const [confirmNew, setConfirmNew] = useState(false)
@@ -25,6 +25,10 @@ export function HomeView() {
   const confirmedCount = useMemo(
     () => players.filter((player) => confirmedIds.includes(player.id)).length,
     [players, confirmedIds],
+  )
+  const absentCount = useMemo(
+    () => players.filter((player) => absentIds.includes(player.id)).length,
+    [players, absentIds],
   )
   const seasonLeader = useMemo(() => buildSeasonRanking(matches)[0] ?? null, [matches])
 
@@ -91,6 +95,13 @@ export function HomeView() {
                 className="relative inline-flex h-11 items-center rounded-full border border-white/35 bg-white/10 px-3.5 text-[13px] font-bold text-white backdrop-blur-sm transition after:absolute after:inset-x-0 after:-inset-y-1 after:content-[''] hover:bg-white/20 active:scale-95 sm:px-4 sm:text-[13.5px]"
               >
                 Elenco
+              </Link>
+              <Link
+                href="/login"
+                className="relative inline-flex h-11 items-center gap-1.5 rounded-full border border-white/35 bg-white/10 px-3.5 text-[13px] font-bold text-white backdrop-blur-sm transition after:absolute after:inset-x-0 after:-inset-y-1 after:content-[''] hover:bg-white/20 active:scale-95 sm:px-4 sm:text-[13.5px]"
+              >
+                <UserRound className="size-4" aria-hidden="true" />
+                Login
               </Link>
               <Link
                 href="/admin"
@@ -196,7 +207,7 @@ export function HomeView() {
                   {!hydrated
                     ? 'Quem vai na próxima pelada?'
                     : confirmedCount > 0
-                      ? `${plural(confirmedCount, 'confirmado', 'confirmados')} para a próxima pelada`
+                      ? `${plural(confirmedCount, 'confirmado', 'confirmados')}${absentCount > 0 ? ` · ${plural(absentCount, 'ausente', 'ausentes')}` : ''} para a próxima pelada`
                       : 'Marque quem confirmou para a próxima'}
                 </span>
               </span>

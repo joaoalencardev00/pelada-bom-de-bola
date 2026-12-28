@@ -10,7 +10,9 @@ import {
   Plus,
   Shuffle,
   Trophy,
+  UserCheck,
   UserPlus,
+  UserX,
   UsersRound,
 } from 'lucide-react'
 import { FlowHeader } from '@/components/match/flow-header'
@@ -48,7 +50,7 @@ const PELADA_RULES = [
 
 export function PeladaCreateView() {
   const router = useRouter()
-  const { hydrated, players, confirmedIds, addPlayer, createPelada, isAdmin } = useStats()
+  const { hydrated, players, confirmedIds, absentIds, setAttendance, addPlayer, createPelada, isAdmin } = useStats()
   const [step, setStep] = useState<CreateStep>('pelada')
   const [name, setName] = useState('')
   const [teamCount, setTeamCount] = useState(4)
@@ -65,6 +67,12 @@ export function PeladaCreateView() {
     const rosterIds = new Set(players.map((player) => player.id))
     setSelectedIds(confirmedIds.filter((id) => rosterIds.has(id)))
   }, [hydrated, players, confirmedIds])
+
+  // Quem for marcado como ausente sai da seleção na hora e não entra no sorteio.
+  useEffect(() => {
+    if (absentIds.length === 0) return
+    setSelectedIds((prev) => prev.filter((id) => !absentIds.includes(id)))
+  }, [absentIds])
 
   const roster = useMemo(
     () =>
@@ -150,6 +158,7 @@ export function PeladaCreateView() {
 
   function startDraw() {
     if (!canBuildTeams) return
+    setSelectedIds((prev) => prev.filter((id) => !absentIds.includes(id)))
     const next = drawDraftTeams(selectedPlayers, teamCount)
     setDraftTeams(next.teams)
     setDraw(next)
@@ -314,6 +323,9 @@ export function PeladaCreateView() {
               Toque em quem vai entrar em campo. O sorteio divide todo mundo entre os{' '}
               {plural(teamCount, 'time', 'times')} equilibrando pelo nível de cada jogador.
               {confirmedIds.length > 0 ? ' Quem confirmou presença já entrou selecionado.' : ''}
+              {absentIds.length > 0
+                ? ' Quem está marcado como ausente não entra no sorteio; se chegar, toque em “Chegou”.'
+                : ''}
             </p>
 
             <div className="mt-6 flex items-center justify-between gap-3">
@@ -340,15 +352,48 @@ export function PeladaCreateView() {
             ) : (
               <ul className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
                 {roster.map((player) => {
-                  const active = selectedIds.includes(player.id)
+                  const isAbsent = absentIds.includes(player.id)
+                  const active = !isAbsent && selectedIds.includes(player.id)
+                  const name = displayName(player)
+                  if (isAbsent) {
+                    return (
+                      <li
+                        key={player.id}
+                        className="rounded-2xl bg-red-50 p-2 opacity-80 shadow-card ring-1 ring-red-200"
+                      >
+                        <p className="flex min-h-9 items-center gap-2 px-1.5 text-[14px] font-bold text-ink">
+                          <UserX className="size-4 shrink-0 text-red-700" aria-hidden="true" />
+                          <span className="truncate line-through decoration-red-400 decoration-2">{name}</span>
+                          <span className="ml-auto shrink-0 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-red-700">
+                            ausente
+                          </span>
+                        </p>
+                        {isAdmin ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAttendance(player.id, 'confirmed')
+                              toggleSelected(player.id)
+                            }}
+                            aria-label={`${name} chegou: tirar de ausente e selecionar`}
+                            className="mt-1 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl bg-brand text-[12.5px] font-bold text-white transition hover:brightness-110 active:scale-95"
+                          >
+                            <UserCheck className="size-4" aria-hidden="true" />
+                            Chegou
+                          </button>
+                        ) : null}
+                      </li>
+                    )
+                  }
                   return (
-                    <li key={player.id}>
+                    <li key={player.id} className="relative">
                       <button
                         type="button"
                         aria-pressed={active}
                         onClick={() => toggleSelected(player.id)}
                         className={cn(
                           'flex h-13 w-full items-center gap-2.5 rounded-2xl px-3.5 text-left text-[14.5px] font-bold transition active:scale-[0.98]',
+                          isAdmin && 'pr-13',
                           active
                             ? 'gradient-primary text-white shadow-card'
                             : 'bg-card text-ink shadow-card ring-1 ring-border/70 hover:bg-sky/60',
@@ -363,8 +408,22 @@ export function PeladaCreateView() {
                         >
                           <Check className="size-3" strokeWidth={3.5} />
                         </span>
-                        <span className="truncate">{displayName(player)}</span>
+                        <span className="truncate">{name}</span>
                       </button>
+                      {isAdmin ? (
+                        <button
+                          type="button"
+                          aria-label={`Marcar ${name} como ausente: faltou`}
+                          title="Faltou"
+                          onClick={() => setAttendance(player.id, 'absent')}
+                          className={cn(
+                            'absolute right-1.5 top-1/2 grid size-10 -translate-y-1/2 place-items-center rounded-full transition active:scale-90',
+                            active ? 'bg-white/15 text-white' : 'bg-red-50 text-red-700 ring-1 ring-red-200',
+                          )}
+                        >
+                          <UserX className="size-4" aria-hidden="true" />
+                        </button>
+                      ) : null}
                     </li>
                   )
                 })}

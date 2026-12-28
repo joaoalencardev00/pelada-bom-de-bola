@@ -1,5 +1,5 @@
 import type { AdminRecord, AdminSession } from './admin'
-import type { Match, OngoingMatch, Pelada, Player } from './types'
+import type { AttendanceMarks, Match, OngoingMatch, Pelada, Player } from './types'
 
 const PREFIX = 'pelada-bom-de-bola.v1'
 const LEGACY_PREFIX = 'marcolada-stats.v1'
@@ -102,8 +102,8 @@ export interface StoredSnapshot {
   matches: Match[]
   ongoing: OngoingMatch | null
   peladas: Pelada[]
-  /** Ids de quem confirmou presença para a próxima pelada (controle local do organizador). */
-  confirmedIds: string[]
+  /** Presença da próxima pelada: confirmado/ausente por jogador (ausente do mapa = pendente). */
+  attendance: AttendanceMarks
   /** Registro do admin local (salt + hash da senha), se já foi criado. */
   admin: AdminRecord | null
   /** Sessão de admin aberta neste aparelho, se houver e não tiver expirado. */
@@ -120,9 +120,30 @@ export function loadSnapshot(): StoredSnapshot {
     matches: read<Match[]>(STORAGE_KEYS.matches) ?? [],
     ongoing: ongoing ? { ...ongoing, pelada: ongoing.pelada ?? null } : null,
     peladas: read<Pelada[]>(STORAGE_KEYS.peladas) ?? [],
-    confirmedIds: read<string[]>(STORAGE_KEYS.attendance) ?? [],
+    attendance: readAttendance(),
     admin: read<AdminRecord>(STORAGE_KEYS.admin),
     adminSession: read<AdminSession>(STORAGE_KEYS.adminSession),
     starAdjustments: read<Record<string, number>>(STORAGE_KEYS.starAdjustments) ?? {},
   }
+}
+
+/**
+ * Lê a presença salva. Formato antigo era uma lista de ids confirmados;
+ * o novo é um mapa id -> 'confirmed' | 'absent'. Os dois continuam valendo.
+ */
+function readAttendance(): AttendanceMarks {
+  const raw = read<unknown>(STORAGE_KEYS.attendance)
+  if (Array.isArray(raw)) {
+    return Object.fromEntries(
+      raw.filter((id): id is string => typeof id === 'string').map((id) => [id, 'confirmed' as const]),
+    )
+  }
+  if (raw && typeof raw === 'object') {
+    const marks: AttendanceMarks = {}
+    for (const [id, status] of Object.entries(raw as Record<string, unknown>)) {
+      if (status === 'confirmed' || status === 'absent') marks[id] = status
+    }
+    return marks
+  }
+  return {}
 }

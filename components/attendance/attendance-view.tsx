@@ -3,15 +3,27 @@
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { useMemo, useState } from 'react'
-import { CalendarCheck2, Check, Link2, Play, Trophy, UserPlus, UsersRound } from 'lucide-react'
+import {
+  CalendarCheck2,
+  Check,
+  Link2,
+  Play,
+  Trophy,
+  UserCheck,
+  UserPlus,
+  UserX,
+  UsersRound,
+} from 'lucide-react'
 import { EmptyState } from '@/components/ui/empty-state'
 import { PageHeader } from '@/components/ui/page-header'
 import { PageLoading } from '@/components/ui/page-loading'
 import { StickyFooter } from '@/components/ui/sticky-footer'
 import { displayName, initials, plural } from '@/lib/format'
 import { useStats } from '@/lib/store'
-import { playerNivel } from '@/lib/types'
+import { playerNivel, type AttendanceStatus } from '@/lib/types'
 import { cn } from '@/lib/utils'
+
+const STATUS_ORDER: Record<AttendanceStatus, number> = { confirmed: 0, pending: 1, absent: 2 }
 
 export function AttendanceView() {
   const router = useRouter()
@@ -19,28 +31,42 @@ export function AttendanceView() {
     hydrated,
     players,
     ongoing,
+    attendance,
     confirmedIds,
+    absentIds,
     toggleConfirmed,
+    setAttendance,
     setAllConfirmed,
-    clearConfirmed,
+    clearAttendance,
     startSetup,
+    isAdmin,
+    adminEmail,
+    linkedPlayerId,
     serverMode,
     syncStatus,
   } = useStats()
   const [linkCopied, setLinkCopied] = useState(false)
 
+  const statusOf = (playerId: string): AttendanceStatus => attendance[playerId] ?? 'pending'
+
   const roster = useMemo(
     () =>
-      [...players].sort((a, b) =>
-        displayName(a).localeCompare(displayName(b), 'pt-BR', { sensitivity: 'base' }),
-      ),
-    [players],
+      [...players].sort((a, b) => {
+        const byStatus = STATUS_ORDER[attendance[a.id] ?? 'pending'] - STATUS_ORDER[attendance[b.id] ?? 'pending']
+        return byStatus !== 0
+          ? byStatus
+          : displayName(a).localeCompare(displayName(b), 'pt-BR', { sensitivity: 'base' })
+      }),
+    [players, attendance],
   )
   const confirmed = useMemo(
     () => roster.filter((player) => confirmedIds.includes(player.id)),
     [roster, confirmedIds],
   )
-  const allConfirmed = roster.length > 0 && confirmed.length === roster.length
+  const absent = useMemo(() => roster.filter((player) => absentIds.includes(player.id)), [roster, absentIds])
+  const pendingCount = players.length - confirmed.length - absent.length
+  const allConfirmed = players.length > 0 && confirmed.length + absent.length === players.length && absent.length === 0
+  const hasMarks = confirmed.length > 0 || absent.length > 0
 
   if (!hydrated) return <PageLoading />
 
@@ -80,7 +106,7 @@ export function AttendanceView() {
           title="Presença"
           subtitle={
             players.length > 0
-              ? `${plural(confirmed.length, 'confirmado', 'confirmados')} de ${plural(players.length, 'jogador', 'jogadores')} do elenco`
+              ? `${plural(confirmed.length, 'confirmado', 'confirmados')}, ${plural(absent.length, 'ausente', 'ausentes')} e ${pendingCount} sem resposta`
               : 'Quem vai na próxima pelada?'
           }
           backHref="/"
@@ -99,6 +125,11 @@ export function AttendanceView() {
             {serverMode
               ? 'Toque no seu nome para confirmar. A lista sincroniza entre aparelhos: mande o link desta tela no grupo e cada um confirma do próprio celular, sem login. Ao começar uma partida ou criar uma pelada, os confirmados já entram selecionados.'
               : 'Toque em quem confirmou no grupo. É um controle local seu, salvo neste aparelho: ninguém confirma por link. Ao começar uma partida ou criar uma pelada, os confirmados já entram selecionados.'}
+          </p>
+          <p className="mt-1.5 text-[13px] leading-snug text-subtle">
+            {isAdmin
+              ? 'Faltou na hora do jogo? Toque em “Faltou” ao lado do nome: quem está ausente não entra na seleção nem no sorteio. Se a pessoa chegar atrasada, toque em “Chegou” para voltar.'
+              : 'Quem faltar na hora do jogo pode ser marcado como ausente pelo admin e fica fora do sorteio.'}
           </p>
           {serverMode ? (
             <>
@@ -121,13 +152,33 @@ export function AttendanceView() {
               </p>
             </>
           ) : null}
+
+          {players.length > 0 ? (
+            <div className="mt-3 flex flex-wrap gap-2" aria-label="Resumo da presença">
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-brand px-3 py-1.5 text-[12px] font-bold text-white">
+                <UserCheck className="size-3.5" aria-hidden="true" />
+                {plural(confirmed.length, 'confirmado', 'confirmados')}
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-red-100 px-3 py-1.5 text-[12px] font-bold text-red-700">
+                <UserX className="size-3.5" aria-hidden="true" />
+                {plural(absent.length, 'ausente', 'ausentes')}
+              </span>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-card px-3 py-1.5 text-[12px] font-bold text-subtle ring-1 ring-border">
+                {pendingCount} sem resposta
+              </span>
+            </div>
+          ) : null}
+
           <p aria-live="polite" className="mt-3 text-[13px] font-bold text-navy">
             {confirmed.length === 0
               ? 'Ninguém confirmado ainda.'
-              : `${plural(confirmed.length, 'confirmado', 'confirmados')}: ${confirmed
-                  .map((player) => displayName(player))
-                  .join(', ')}`}
+              : `Confirmados: ${confirmed.map((player) => displayName(player)).join(', ')}`}
           </p>
+          {absent.length > 0 ? (
+            <p aria-live="polite" className="mt-1 text-[13px] font-semibold text-red-700">
+              Ausentes: {absent.map((player) => displayName(player)).join(', ')}
+            </p>
+          ) : null}
         </section>
 
         {players.length === 0 ? (
@@ -160,10 +211,10 @@ export function AttendanceView() {
                 >
                   {allConfirmed ? 'Desmarcar todos' : 'Confirmar todos'}
                 </button>
-                {confirmed.length > 0 ? (
+                {hasMarks ? (
                   <button
                     type="button"
-                    onClick={clearConfirmed}
+                    onClick={clearAttendance}
                     className="rounded-full bg-card px-3.5 py-2 text-[12px] font-bold text-subtle shadow-card ring-1 ring-border transition hover:bg-sky active:scale-95"
                   >
                     Limpar lista
@@ -171,45 +222,75 @@ export function AttendanceView() {
                 ) : null}
               </span>
             </div>
+            {hasMarks ? (
+              <p className="mt-2 text-[12px] font-medium text-subtle">
+                “Limpar lista” apaga confirmações e ausências para a próxima pelada.
+              </p>
+            ) : null}
 
             <ul className="mt-3 space-y-2.5">
               {roster.map((player) => {
-                const active = confirmedIds.includes(player.id)
+                const status = statusOf(player.id)
+                const active = status === 'confirmed'
+                const isAbsent = status === 'absent'
+                const name = displayName(player)
                 return (
-                  <li key={player.id}>
+                  <li
+                    key={player.id}
+                    className={cn(
+                      'flex items-stretch gap-2 rounded-[20px] p-2 transition',
+                      active
+                        ? 'gradient-primary text-white shadow-card'
+                        : isAbsent
+                          ? 'bg-red-50 text-ink opacity-75 shadow-card ring-1 ring-red-200'
+                          : 'bg-card text-ink shadow-card ring-1 ring-border/70',
+                    )}
+                  >
                     <button
                       type="button"
                       aria-pressed={active}
+                      aria-label={
+                        isAbsent
+                          ? `${name} está ausente${isAdmin ? '. Toque em Chegou se ele aparecer' : ''}`
+                          : active
+                            ? `Desconfirmar ${name}`
+                            : `Confirmar ${name}`
+                      }
+                      disabled={
+                        (isAbsent && !isAdmin) ||
+                        // Conta vinculada a um jogador só confirma a presença dele mesmo.
+                        (Boolean(adminEmail) && Boolean(linkedPlayerId) && !isAdmin && linkedPlayerId !== player.id)
+                      }
                       onClick={() => toggleConfirmed(player.id)}
-                      className={cn(
-                        'flex min-h-14 w-full items-center gap-3 rounded-[20px] px-4 py-2.5 text-left transition active:scale-[0.99]',
-                        active
-                          ? 'gradient-primary text-white shadow-card'
-                          : 'bg-card text-ink shadow-card ring-1 ring-border/70 hover:bg-sky/60',
-                      )}
+                      className="flex min-h-12 min-w-0 flex-1 items-center gap-3 rounded-2xl px-2 py-1 text-left transition active:scale-[0.99] disabled:cursor-default"
                     >
                       <span
                         className={cn(
                           'grid size-10 shrink-0 place-items-center rounded-full text-[12px] font-extrabold',
-                          active ? 'bg-white/20 text-white' : 'bg-sky text-brand',
+                          active ? 'bg-white/20 text-white' : isAbsent ? 'bg-red-100 text-red-700' : 'bg-sky text-brand',
                         )}
                         aria-hidden="true"
                       >
-                        {initials(displayName(player))}
+                        {initials(name)}
                       </span>
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-[15px] font-extrabold leading-tight">
-                          {displayName(player)}
+                        <span
+                          className={cn(
+                            'block truncate text-[15px] font-extrabold leading-tight',
+                            isAbsent && 'line-through decoration-red-400 decoration-2',
+                          )}
+                        >
+                          {name}
                         </span>
                         <span
                           className={cn(
                             'mt-0.5 block text-[12px] font-semibold',
-                            active ? 'text-white/75' : 'text-subtle',
+                            active ? 'text-white/75' : isAbsent ? 'text-red-700' : 'text-subtle',
                           )}
                         >
                           {player.posicao ? `${player.posicao} · ` : ''}
                           {playerNivel(player)} {playerNivel(player) === 1 ? 'estrela' : 'estrelas'}
-                          {active ? ' · confirmado' : ''}
+                          {active ? ' · confirmado' : isAbsent ? ' · ausente — faltou' : ' · sem resposta'}
                         </span>
                       </span>
                       <span
@@ -217,13 +298,58 @@ export function AttendanceView() {
                           'grid size-7 shrink-0 place-items-center rounded-full border-2 transition-colors',
                           active
                             ? 'border-white bg-white text-brand'
-                            : 'border-border text-transparent',
+                            : isAbsent
+                              ? 'border-red-300 bg-red-100 text-red-700'
+                              : 'border-border text-transparent',
                         )}
                         aria-hidden="true"
                       >
-                        <Check className="size-4" strokeWidth={3.5} />
+                        {isAbsent ? (
+                          <UserX className="size-4" strokeWidth={2.5} />
+                        ) : (
+                          <Check className="size-4" strokeWidth={3.5} />
+                        )}
                       </span>
                     </button>
+
+                    {isAdmin ? (
+                      isAbsent ? (
+                        <span className="flex shrink-0 flex-col justify-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setAttendance(player.id, 'confirmed')}
+                            aria-label={`${name} chegou: voltar para confirmado`}
+                            className="flex min-h-11 items-center justify-center gap-1.5 rounded-xl bg-brand px-3 text-[12.5px] font-bold text-white transition hover:brightness-110 active:scale-95"
+                          >
+                            <UserCheck className="size-4" aria-hidden="true" />
+                            Chegou
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setAttendance(player.id, 'pending')}
+                            aria-label={`Tirar ${name} de ausente e deixar sem resposta`}
+                            className="flex min-h-9 items-center justify-center rounded-xl bg-card px-3 text-[11.5px] font-bold text-subtle ring-1 ring-border transition hover:bg-sky active:scale-95"
+                          >
+                            Sem resposta
+                          </button>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setAttendance(player.id, 'absent')}
+                          aria-label={`Marcar ${name} como ausente: faltou`}
+                          className={cn(
+                            'flex min-h-12 shrink-0 items-center justify-center gap-1.5 self-center rounded-xl px-3 text-[12.5px] font-bold transition active:scale-95',
+                            active
+                              ? 'bg-white/15 text-white ring-1 ring-white/40 hover:bg-white/25'
+                              : 'bg-red-50 text-red-700 ring-1 ring-red-200 hover:bg-red-100',
+                          )}
+                        >
+                          <UserX className="size-4" aria-hidden="true" />
+                          Faltou
+                        </button>
+                      )
+                    ) : null}
                   </li>
                 )
               })}

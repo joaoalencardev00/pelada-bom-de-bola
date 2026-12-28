@@ -38,6 +38,8 @@ import {
 } from './sync'
 import { playerNivel } from './types'
 import type {
+  AttendanceMarks,
+  AttendanceStatus,
   Match,
   MatchEvent,
   MatchTeam,
@@ -172,17 +174,37 @@ export interface CreatePeladaInput {
  */
 export type SyncStatus = 'local' | 'syncing' | 'synced' | 'pending' | 'offline'
 
+/** Limite de admins aprovados no total (o organizador + dois amigos). */
+export const MAX_ADMINS = 3
+
+export type ServerAdminStatus = 'approved' | 'pending' | 'rejected' | 'none' | 'legacy'
+
+export interface AdminRequest {
+  userId: string
+  email: string
+  status: 'pending' | 'approved' | 'rejected'
+  requestedAt: string | null
+}
+
 interface StatsContextValue {
   hydrated: boolean
   players: Player[]
   matches: Match[]
   peladas: Pelada[]
   ongoing: OngoingMatch | null
-  /** Ids de quem confirmou presença para a próxima pelada (controle local). */
+  /** Presença da próxima pelada: confirmado/ausente por jogador (fora do mapa = pendente). */
+  attendance: AttendanceMarks
+  /** Ids de quem confirmou presença. */
   confirmedIds: string[]
+  /** Ids de quem o admin marcou como ausente (faltou). */
+  absentIds: string[]
+  /** Confirma/desconfirma um nome (visitante pode; não mexe em quem está ausente). */
   toggleConfirmed: (playerId: string) => void
+  /** Marca o estado de presença. Ausente é só do admin. */
+  setAttendance: (playerId: string, status: AttendanceStatus) => void
   setAllConfirmed: (confirmed: boolean) => void
-  clearConfirmed: () => void
+  /** Limpa a lista inteira: confirmações e ausências. */
+  clearAttendance: () => void
   addPlayer: (input: PlayerInput) => Player
   updatePlayer: (id: string, input: PlayerInput) => void
   deletePlayer: (id: string) => void
@@ -208,8 +230,36 @@ interface StatsContextValue {
   /** true quando o Supabase está configurado (modo servidor). */
   serverMode: boolean
   syncStatus: SyncStatus
-  /** E-mail do admin conectado via Supabase Auth, no modo servidor. */
+  /** E-mail da conta conectada via Supabase Auth, no modo servidor. */
   adminEmail: string | null
+  /**
+   * Situação da conta conectada: approved (admin de verdade), pending
+   * (pedido aguardando), rejected, none (sem pedido) ou legacy (servidor
+   * ainda sem a tabela de admins: autenticado continua valendo como admin).
+   */
+  serverAdminStatus: ServerAdminStatus | null
+  /** Pedidos/admins visíveis para esta conta (admin aprovado vê todos). */
+  adminRequests: AdminRequest[]
+  /** true enquanto não há nenhum admin aprovado e o primeiro pode se ativar. */
+  adminBootstrapAvailable: boolean
+  /** Recarrega pedidos e situação de admin do servidor. */
+  refreshAdminRequests: () => Promise<ServerAdminStatus | null>
+  /** Pede para ser admin com a conta conectada. Retorna erro ou null. */
+  requestAdmin: () => Promise<string | null>
+  /** Ativa o primeiro admin aprovado (só enquanto não houver nenhum). */
+  activateFirstAdmin: () => Promise<string | null>
+  /** Admin aprovado aprova ou recusa um pedido. Retorna erro ou null. */
+  decideAdminRequest: (userId: string, approve: boolean) => Promise<string | null>
+  /** Jogador do elenco vinculado à conta conectada, se houver. */
+  linkedPlayerId: string | null
+  /** A tabela de vínculo existe no servidor? */
+  profilesAvailable: boolean
+  /** Modo servidor: cria conta normal (sem pedir admin). Retorna erro ou null. */
+  signUpUser: (email: string, password: string) => Promise<string | null>
+  /** Vincula a conta conectada a um jogador do elenco. Retorna erro ou null. */
+  linkPlayer: (playerId: string) => Promise<string | null>
+  /** Desfaz o vínculo da conta conectada. Retorna erro ou null. */
+  unlinkPlayer: () => Promise<string | null>
   /** Modo servidor: cria a conta do admin. Retorna erro em português ou null. */
   signUpAdmin: (email: string, password: string) => Promise<string | null>
   /** Modo servidor: entra com e-mail e senha. Retorna erro em português ou null. */
@@ -247,15 +297,25 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   const [matches, setMatches] = useState<Match[]>([])
   const [peladas, setPeladas] = useState<Pelada[]>([])
   const [ongoing, setOngoing] = useState<OngoingMatch | null>(null)
-  const [confirmedIds, setConfirmedIds] = useState<string[]>([])
+  const [attendance, setAttendanceState] = useState<AttendanceMarks>({})
   const [admin, setAdmin] = useState<AdminRecord | null>(null)
   const [adminSession, setAdminSession] = useState<AdminSession | null>(null)
   const [starAdjustments, setStarAdjustments] = useState<Record<string, number>>({})
   const serverMode = isSupabaseConfigured()
   const [syncStatus, setSyncStatus] = useState<SyncStatus>(serverMode ? 'syncing' : 'local')
   const [serverAdminEmail, setServerAdminEmail] = useState<string | null>(null)
-  const confirmedRef = useRef(confirmedIds)
-  confirmedRef.current = confirmedIds
+  const [serverAdminStatus, setServerAdminStatus] = useState<ServerAdminStatus | null>(null)
+  const [adminRequests, setAdminRequests] = useState<AdminRequest[]>([])
+  const [adminBootstrapAvailable, setAdminBootstrapAvailable] = useState(false)
+  const [linkedPlayerId, setLinkedPlayerId] = useState<string | null>(null)
+  const [profilesAvailable, setProfilesAvailable] = useState(false)
+  const linkedPlayerRef = useRef<string | null>(null)
+  const serverUserIdRef = useRef<string | null>(null)
+  const requestAdminRef = useRef<() => Promise<string | null>>(async () => null)
+  const attendanceRef = useRef(attendance)
+  attendanceRef.current = attendance
+  const adminRef = useRef<AdminRecord | null>(null)
+  const adminSessionRef = useRef<AdminSession | null>(null)
   const playersRef = useRef(players)
   playersRef.current = players
   const matchesRef = useRef(matches)
@@ -278,13 +338,87 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       players: playersRef.current,
       matches: matchesRef.current,
       peladas: peladasRef.current,
-      confirmedIds: confirmedRef.current,
+      attendance: attendanceRef.current,
+      linkedPlayerId: linkedPlayerRef.current,
       starAdjustments: starAdjustmentsRef.current,
     }
   }, [])
 
   const persistSyncMeta = useCallback(() => {
     writeJSON(STORAGE_KEYS.syncMeta, { dirty: syncDirtyRef.current, knownIds: knownIdsRef.current })
+  }, [])
+
+  /**
+   * Descobre se a conta conectada é admin aprovado, pendente ou recusada.
+   * Servidor ainda sem a tabela de admins (migração não rodada): mantém o
+   * comportamento antigo, em que estar autenticado já valia como admin,
+   * para ninguém ficar trancado fora do próprio app.
+   */
+  const refreshAdminStatus = useCallback(async (): Promise<ServerAdminStatus | null> => {
+    const supabase = getSupabase()
+    if (!supabase) return null
+    const { data: sessionData } = await supabase.auth.getSession()
+    const user = sessionData.session?.user ?? null
+    serverUserIdRef.current = user?.id ?? null
+    setServerAdminEmail(user?.email ?? null)
+    if (!user) {
+      serverAdminRef.current = false
+      setServerAdminStatus(null)
+      setAdminRequests([])
+      setAdminBootstrapAvailable(false)
+      linkedPlayerRef.current = null
+      setLinkedPlayerId(null)
+      return null
+    }
+    // Vínculo conta -> jogador do elenco (login normal). Tabela ausente =
+    // migração de login ainda não rodada; o resto continua funcionando.
+    const profile = await supabase.from('profiles').select('player_id').eq('user_id', user.id).maybeSingle()
+    if (profile.error) {
+      setProfilesAvailable(false)
+      linkedPlayerRef.current = null
+      setLinkedPlayerId(null)
+    } else {
+      setProfilesAvailable(true)
+      linkedPlayerRef.current = profile.data?.player_id ?? null
+      setLinkedPlayerId(profile.data?.player_id ?? null)
+    }
+    const { data, error } = await supabase
+      .from('admins')
+      .select('user_id, email, status, requested_at')
+      .order('requested_at', { ascending: true })
+    if (error) {
+      // Tabela ainda não existe (migração de admins não rodada): modo antigo.
+      serverAdminRef.current = true
+      setServerAdminStatus('legacy')
+      setAdminRequests([])
+      setAdminBootstrapAvailable(false)
+      return 'legacy'
+    }
+    const rows = (data ?? []) as {
+      user_id: string
+      email: string
+      status: AdminRequest['status']
+      requested_at: string | null
+    }[]
+    setAdminRequests(
+      rows.map((row) => ({
+        userId: row.user_id,
+        email: row.email,
+        status: row.status,
+        requestedAt: row.requested_at,
+      })),
+    )
+    const mine = rows.find((row) => row.user_id === user.id)
+    const status: ServerAdminStatus = mine ? mine.status : 'none'
+    setServerAdminStatus(status)
+    serverAdminRef.current = status === 'approved'
+    if (status !== 'approved') {
+      const { data: bootstrap } = await supabase.rpc('admin_bootstrap_available')
+      setAdminBootstrapAvailable(Boolean(bootstrap))
+    } else {
+      setAdminBootstrapAvailable(false)
+    }
+    return status
   }, [])
 
   const pushNow = useCallback(async () => {
@@ -295,8 +429,12 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       const snapshot = currentSnapshot()
       // Visitante sem login só escreve presença; o resto espera o admin.
       const attendanceOnly = !serverAdminRef.current
-      knownIdsRef.current = await pushRemote(supabase, snapshot, knownIdsRef.current, { attendanceOnly })
-      if (attendanceOnly && snapshotHasData(snapshot)) {
+      const result = await pushRemote(supabase, snapshot, knownIdsRef.current, { attendanceOnly })
+      knownIdsRef.current = result.knownIds
+      const hasAbsent = Object.values(snapshot.attendance).includes('absent')
+      if ((attendanceOnly && snapshotHasData(snapshot)) || (hasAbsent && !result.attendanceStatusSaved)) {
+        // Sem a coluna de status no servidor, a ausência fica pendente de
+        // migração: guardada neste aparelho, sobe quando o SQL for rodado.
         // Presença subiu, mas elenco/histórico locais ainda precisam do admin.
         syncDirtyRef.current = true
         persistSyncMeta()
@@ -331,9 +469,12 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     setMatches(snapshot.matches)
     setOngoing(snapshot.ongoing)
     setPeladas(snapshot.peladas)
-    setConfirmedIds(snapshot.confirmedIds)
+    setAttendanceState(snapshot.attendance)
     setAdmin(snapshot.admin)
-    setAdminSession(isSessionValid(snapshot.adminSession) ? snapshot.adminSession : null)
+    adminRef.current = snapshot.admin
+    const session = isSessionValid(snapshot.adminSession) ? snapshot.adminSession : null
+    setAdminSession(session)
+    adminSessionRef.current = session
     setStarAdjustments(snapshot.starAdjustments)
   }, [])
 
@@ -365,8 +506,16 @@ export function StatsProvider({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     if (!hydrated) return
-    writeJSON(STORAGE_KEYS.attendance, confirmedIds)
-  }, [hydrated, confirmedIds])
+    writeJSON(STORAGE_KEYS.attendance, attendance)
+  }, [hydrated, attendance])
+
+  useEffect(() => {
+    adminRef.current = admin
+  }, [admin])
+
+  useEffect(() => {
+    adminSessionRef.current = adminSession
+  }, [adminSession])
 
   useEffect(() => {
     if (!hydrated) return
@@ -398,7 +547,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!hydrated) return
     schedulePush()
-  }, [hydrated, players, matches, peladas, confirmedIds, starAdjustments, schedulePush])
+  }, [hydrated, players, matches, peladas, attendance, starAdjustments, schedulePush])
 
   // Sincronização inicial e sessão do admin no modo servidor.
   useEffect(() => {
@@ -423,15 +572,13 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     async function initialSync() {
       setSyncStatus('syncing')
       try {
-        const { data: sessionData } = await supabase!.auth.getSession()
-        const email = sessionData.session?.user.email ?? null
-        serverAdminRef.current = Boolean(sessionData.session)
-        if (!cancelled) setServerAdminEmail(email)
+        await refreshAdminStatus()
+        if (cancelled) return
 
         const remote = await fetchRemote(supabase!)
         if (cancelled) return
         const local = currentSnapshot()
-        const remoteEmpty = !snapshotHasData(remote) && remote.confirmedIds.length === 0
+        const remoteEmpty = !snapshotHasData(remote) && Object.keys(remote.attendance).length === 0
 
         if (remoteEmpty && snapshotHasData(local)) {
           // Primeira conexão: os dados deste aparelho migram para o servidor.
@@ -470,7 +617,18 @@ export function StatsProvider({ children }: { children: ReactNode }) {
         setPlayers(remote.players)
         setMatches(remote.matches)
         setPeladas(remote.peladas)
-        setConfirmedIds(remote.confirmedIds)
+        // Servidor ainda sem a coluna de status: preserva as ausências locais,
+        // que ele não conhece, em vez de apagá-las ao abrir o app.
+        const mergedAttendance =
+          remote.attendanceHasStatus === false
+            ? {
+                ...remote.attendance,
+                ...Object.fromEntries(
+                  Object.entries(local.attendance).filter(([, status]) => status === 'absent'),
+                ),
+              }
+            : remote.attendance
+        setAttendanceState(mergedAttendance)
         setStarAdjustments(remote.starAdjustments)
         knownIdsRef.current = snapshotKnownIds(remote)
         syncDirtyRef.current = false
@@ -491,12 +649,13 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     void initialSync()
 
     const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
-      serverAdminRef.current = Boolean(session)
-      setServerAdminEmail(session?.user.email ?? null)
-      // Admin entrou com alterações/migração pendentes: envia agora.
-      if (session && syncDirtyRef.current && initialSyncDoneRef.current) {
-        void pushNow()
-      }
+      void (async () => {
+        await refreshAdminStatus()
+        // Admin aprovado entrou com alterações/migração pendentes: envia agora.
+        if (session && serverAdminRef.current && syncDirtyRef.current && initialSyncDoneRef.current) {
+          void pushNow()
+        }
+      })()
     })
 
     return () => {
@@ -538,7 +697,12 @@ export function StatsProvider({ children }: { children: ReactNode }) {
 
   const deletePlayer = useCallback((id: string) => {
     setPlayers((prev) => prev.filter((player) => player.id !== id))
-    setConfirmedIds((prev) => prev.filter((confirmed) => confirmed !== id))
+    setAttendanceState((prev) => {
+      if (!(id in prev)) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
     // Se o jogador estava selecionado para a próxima partida, tira ele de lá também.
     setOngoing((prev) =>
       prev && prev.phase === 'setup'
@@ -609,7 +773,13 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     if (supabase) {
       void supabase.auth.signOut()
       serverAdminRef.current = false
+      serverUserIdRef.current = null
       setServerAdminEmail(null)
+      setServerAdminStatus(null)
+      setAdminRequests([])
+      setAdminBootstrapAvailable(false)
+      linkedPlayerRef.current = null
+      setLinkedPlayerId(null)
     }
   }, [])
 
@@ -622,12 +792,16 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       options: { emailRedirectTo: `${window.location.origin}/admin` },
     })
     if (error) return traduzErroAuth(error.message)
-    // Sem sessão imediata = o Supabase pediu confirmação por e-mail.
+    // Sem sessão imediata = o Supabase pediu confirmação por e-mail. Depois de
+    // confirmar e entrar, a pessoa toca em "Pedir para ser admin" aqui.
     if (!data.session) {
-      return 'Conta criada. Confirme pelo link enviado ao seu e-mail e depois entre aqui.'
+      return 'Conta criada. Confirme pelo link enviado ao seu e-mail, entre aqui e toque em “Pedir para ser admin”.'
     }
-    return null
-  }, [])
+    // Conta criada e conectada: já entra o pedido de admin como pendente,
+    // sem nenhum poder de escrita até o organizador aprovar.
+    await refreshAdminStatus()
+    return requestAdminRef.current()
+  }, [refreshAdminStatus])
 
   const signInAdmin = useCallback(async (email: string, password: string): Promise<string | null> => {
     const supabase = getSupabase()
@@ -652,25 +826,199 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     return error ? traduzErroAuth(error.message) : null
   }, [])
 
-  const toggleConfirmed = useCallback((playerId: string) => {
-    setConfirmedIds((prev) =>
-      prev.includes(playerId) ? prev.filter((id) => id !== playerId) : [...prev, playerId],
+  const isAdminNow = useCallback(() => {
+    return serverMode
+      ? serverAdminRef.current
+      : adminRef.current != null && isSessionValid(adminSessionRef.current)
+  }, [serverMode])
+
+  const setAttendance = useCallback(
+    (playerId: string, status: AttendanceStatus) => {
+      // Marcar (ou desfazer) ausência é ação do admin, na hora do jogo.
+      const current = attendanceRef.current[playerId] ?? 'pending'
+      if ((status === 'absent' || current === 'absent') && !isAdminNow()) return
+      setAttendanceState((prev) => {
+        if (status === 'pending') {
+          if (!(playerId in prev)) return prev
+          const next = { ...prev }
+          delete next[playerId]
+          return next
+        }
+        return prev[playerId] === status ? prev : { ...prev, [playerId]: status }
+      })
+      if (status === 'absent') {
+        // Quem faltou sai da seleção e dos times em montagem na hora.
+        setOngoing((prev) =>
+          prev && prev.phase === 'setup'
+            ? {
+                ...prev,
+                selectedIds: prev.selectedIds.filter((id) => id !== playerId),
+                teams: prev.teams.map((team) => ({
+                  ...team,
+                  roster: team.roster.filter((member) => member.id !== playerId),
+                })) as [MatchTeam, MatchTeam],
+              }
+            : prev,
+        )
+      }
+    },
+    [isAdminNow],
+  )
+
+  const requestAdmin = useCallback(async (): Promise<string | null> => {
+    const supabase = getSupabase()
+    if (!supabase) return 'Servidor não configurado neste site.'
+    const { data: sessionData } = await supabase.auth.getSession()
+    const user = sessionData.session?.user
+    if (!user?.email) return 'Entre com a sua conta para pedir para ser admin.'
+    await refreshAdminStatus()
+    if (serverAdminRef.current) return null
+    const { error } = await supabase.from('admins').upsert(
+      { user_id: user.id, email: user.email, status: 'pending', requested_at: new Date().toISOString() },
+      { onConflict: 'user_id' },
     )
-  }, [])
+    if (error) {
+      return error.message.includes('admins')
+        ? 'O servidor ainda não tem a tabela de admins. Peça ao organizador para rodar a migração.'
+        : `Não foi possível enviar o pedido: ${error.message}`
+    }
+    await refreshAdminStatus()
+    return null
+  }, [refreshAdminStatus])
+  requestAdminRef.current = requestAdmin
+
+  const activateFirstAdmin = useCallback(async (): Promise<string | null> => {
+    const supabase = getSupabase()
+    if (!supabase) return 'Servidor não configurado neste site.'
+    const { data: sessionData } = await supabase.auth.getSession()
+    const user = sessionData.session?.user
+    if (!user?.email) return 'Entre com a sua conta para ativar o admin.'
+    const { error } = await supabase.from('admins').upsert(
+      {
+        user_id: user.id,
+        email: user.email,
+        status: 'approved',
+        decided_at: new Date().toISOString(),
+        decided_by: user.id,
+      },
+      { onConflict: 'user_id' },
+    )
+    if (error) return `Não foi possível ativar o admin: ${error.message}`
+    await refreshAdminStatus()
+    if (syncDirtyRef.current && initialSyncDoneRef.current) void pushNow()
+    return null
+  }, [refreshAdminStatus, pushNow])
+
+  const decideAdminRequest = useCallback(
+    async (userId: string, approve: boolean): Promise<string | null> => {
+      const supabase = getSupabase()
+      if (!supabase) return 'Servidor não configurado neste site.'
+      const { error } = await supabase
+        .from('admins')
+        .update({
+          status: approve ? 'approved' : 'rejected',
+          decided_at: new Date().toISOString(),
+          decided_by: serverUserIdRef.current,
+        })
+        .eq('user_id', userId)
+      if (error) {
+        return error.message.includes('Limite de 3')
+          ? `Limite de ${MAX_ADMINS} admins aprovados atingido. Recuse ou remova um admin antes de aprovar outro.`
+          : `Não foi possível ${approve ? 'aprovar' : 'recusar'}: ${error.message}`
+      }
+      await refreshAdminStatus()
+      return null
+    },
+    [refreshAdminStatus],
+  )
+
+  const signUpUser = useCallback(
+    async (email: string, password: string): Promise<string | null> => {
+      const supabase = getSupabase()
+      if (!supabase) return 'Servidor não configurado neste site.'
+      const { data, error } = await supabase.auth.signUp({
+        email: email.trim(),
+        password,
+        options: { emailRedirectTo: `${window.location.origin}/login` },
+      })
+      if (error) return traduzErroAuth(error.message)
+      if (!data.session) {
+        return 'Conta criada. Confirme pelo link enviado ao seu e-mail e depois entre aqui.'
+      }
+      await refreshAdminStatus()
+      return null
+    },
+    [refreshAdminStatus],
+  )
+
+  const linkPlayer = useCallback(
+    async (playerId: string): Promise<string | null> => {
+      const supabase = getSupabase()
+      if (!supabase) return 'Servidor não configurado neste site.'
+      const { data: sessionData } = await supabase.auth.getSession()
+      const user = sessionData.session?.user
+      if (!user?.email) return 'Entre com a sua conta para vincular o jogador.'
+      const { error } = await supabase.from('profiles').upsert(
+        { user_id: user.id, email: user.email, player_id: playerId },
+        { onConflict: 'user_id' },
+      )
+      if (error) {
+        return error.message.includes('profiles_player_id_key') || error.message.includes('duplicate')
+          ? 'Esse jogador já está vinculado a outra conta. Fale com o organizador se for você mesmo.'
+          : `Não foi possível vincular: ${error.message}`
+      }
+      await refreshAdminStatus()
+      return null
+    },
+    [refreshAdminStatus],
+  )
+
+  const unlinkPlayer = useCallback(async (): Promise<string | null> => {
+    const supabase = getSupabase()
+    if (!supabase) return 'Servidor não configurado neste site.'
+    const { data: sessionData } = await supabase.auth.getSession()
+    const user = sessionData.session?.user
+    if (!user) return 'Entre com a sua conta primeiro.'
+    const { error } = await supabase.from('profiles').delete().eq('user_id', user.id)
+    if (error) return `Não foi possível desvincular: ${error.message}`
+    await refreshAdminStatus()
+    return null
+  }, [refreshAdminStatus])
+
+  const toggleConfirmed = useCallback(
+    (playerId: string) => {
+      const current = attendanceRef.current[playerId] ?? 'pending'
+      // Visitante não desfaz ausência do admin tocando no nome.
+      if (current === 'absent' && !isAdminNow()) return
+      setAttendance(playerId, current === 'confirmed' ? 'pending' : 'confirmed')
+    },
+    [isAdminNow, setAttendance],
+  )
 
   const setAllConfirmed = useCallback((confirmed: boolean) => {
-    setConfirmedIds(confirmed ? playersRef.current.map((player) => player.id) : [])
+    setAttendanceState((prev) => {
+      const next: AttendanceMarks = {}
+      for (const player of playersRef.current) {
+        // Ausência marcada pelo admin não é desfeita pelo "confirmar todos".
+        if (prev[player.id] === 'absent') next[player.id] = 'absent'
+        else if (confirmed) next[player.id] = 'confirmed'
+      }
+      return next
+    })
   }, [])
 
-  const clearConfirmed = useCallback(() => {
-    setConfirmedIds([])
+  const clearAttendance = useCallback(() => {
+    // Limpar para a próxima pelada apaga confirmações e ausências juntas.
+    setAttendanceState({})
   }, [])
 
   const startSetup = useCallback(() => {
     const next = createOngoing()
     // Quem confirmou presença já entra pré-selecionado para montar os times.
     const rosterIds = new Set(playersRef.current.map((player) => player.id))
-    next.selectedIds = confirmedRef.current.filter((id) => rosterIds.has(id))
+    next.selectedIds = Object.entries(attendanceRef.current)
+      .filter(([id, status]) => status === 'confirmed' && rosterIds.has(id))
+      .map(([id]) => id)
     setOngoing(next)
   }, [])
 
@@ -754,6 +1102,8 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   }, [])
 
   const toggleSelected = useCallback((playerId: string) => {
+    // Quem está marcado como ausente não entra na seleção nem no sorteio.
+    if (attendanceRef.current[playerId] === 'absent') return
     setOngoing((prev) => {
       if (!prev || prev.phase !== 'setup') return prev
       const has = prev.selectedIds.includes(playerId)
@@ -767,16 +1117,18 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   const buildTeams = useCallback(() => {
     setOngoing((prev) => {
       if (!prev || prev.phase !== 'setup') return prev
-      const teams = distributeTeams(prev.selectedIds, playersRef.current, prev.teams, false)
-      return { ...prev, teams, setupStep: 'teams' }
+      const selectedIds = prev.selectedIds.filter((id) => attendanceRef.current[id] !== 'absent')
+      const teams = distributeTeams(selectedIds, playersRef.current, prev.teams, false)
+      return { ...prev, selectedIds, teams, setupStep: 'teams' }
     })
   }, [])
 
   const randomizeTeams = useCallback(() => {
     setOngoing((prev) => {
       if (!prev || prev.phase !== 'setup') return prev
-      const teams = distributeTeams(prev.selectedIds, playersRef.current, prev.teams, true)
-      return { ...prev, teams }
+      const selectedIds = prev.selectedIds.filter((id) => attendanceRef.current[id] !== 'absent')
+      const teams = distributeTeams(selectedIds, playersRef.current, prev.teams, true)
+      return { ...prev, selectedIds, teams }
     })
   }, [])
 
@@ -916,6 +1268,15 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     )
   }, [])
 
+  const confirmedIds = useMemo(
+    () => Object.entries(attendance).filter(([, status]) => status === 'confirmed').map(([id]) => id),
+    [attendance],
+  )
+  const absentIds = useMemo(
+    () => Object.entries(attendance).filter(([, status]) => status === 'absent').map(([id]) => id),
+    [attendance],
+  )
+
   const value = useMemo<StatsContextValue>(
     () => ({
       hydrated,
@@ -923,10 +1284,13 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       matches,
       peladas,
       ongoing,
+      attendance,
       confirmedIds,
+      absentIds,
       toggleConfirmed,
+      setAttendance,
       setAllConfirmed,
-      clearConfirmed,
+      clearAttendance,
       addPlayer,
       updatePlayer,
       deletePlayer,
@@ -934,7 +1298,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       applyStarAdjustment,
       starAdjustments,
       adminConfigured: serverMode ? true : admin != null,
-      isAdmin: serverMode ? serverAdminEmail != null : admin != null && isSessionValid(adminSession),
+      isAdmin: serverMode ? serverAdminStatus === 'approved' || serverAdminStatus === 'legacy' : admin != null && isSessionValid(adminSession),
       adminSessionExpiresAt: serverMode ? null : (adminSession?.expiresAt ?? null),
       createAdminPassword,
       loginAdmin,
@@ -943,6 +1307,18 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       serverMode,
       syncStatus,
       adminEmail: serverAdminEmail,
+      serverAdminStatus,
+      adminRequests,
+      adminBootstrapAvailable,
+      refreshAdminRequests: refreshAdminStatus,
+      requestAdmin,
+      activateFirstAdmin,
+      decideAdminRequest,
+      linkedPlayerId,
+      profilesAvailable,
+      signUpUser,
+      linkPlayer,
+      unlinkPlayer,
       signUpAdmin,
       signInAdmin,
       resetAdminPassword,
@@ -973,10 +1349,13 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       matches,
       peladas,
       ongoing,
+      attendance,
       confirmedIds,
+      absentIds,
       toggleConfirmed,
+      setAttendance,
       setAllConfirmed,
-      clearConfirmed,
+      clearAttendance,
       addPlayer,
       updatePlayer,
       deletePlayer,
@@ -992,6 +1371,18 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       serverMode,
       syncStatus,
       serverAdminEmail,
+      serverAdminStatus,
+      adminRequests,
+      adminBootstrapAvailable,
+      refreshAdminStatus,
+      requestAdmin,
+      activateFirstAdmin,
+      decideAdminRequest,
+      linkedPlayerId,
+      profilesAvailable,
+      signUpUser,
+      linkPlayer,
+      unlinkPlayer,
       signUpAdmin,
       signInAdmin,
       resetAdminPassword,

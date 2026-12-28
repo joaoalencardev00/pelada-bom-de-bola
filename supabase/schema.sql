@@ -12,11 +12,20 @@
 -- própria e enxuta, porque é a única coisa que visitante sem login escreve.
 --
 -- Segurança (RLS): leitura pública para a galera ver tudo; escrita nas
--- tabelas principais só para usuário autenticado (o admin, via Supabase
--- Auth); na presença, qualquer pessoa com o link pode confirmar ou
--- desconfirmar um nome do elenco — e só isso. A chave anon do site é
--- pública; quem protege os dados são estas políticas. Nunca coloque a
--- chave service_role no site: ela ignora todas estas regras.
+-- tabelas principais só para admin APROVADO (tabela public.admins, no fim
+-- deste arquivo); na presença, visitante confirma/desconfirma pelo link,
+-- conta vinculada só confirma a própria presença e ausência (faltou) é só
+-- do admin aprovado. Conta normal e pedido de admin pendente não escrevem
+-- elenco, partidas nem estrelas. A chave anon do site é pública; quem
+-- protege os dados são estas políticas. Nunca coloque a chave
+-- service_role no site: ela ignora todas estas regras.
+--
+-- Este arquivo já inclui as migrações de ausência, admins aprovados e
+-- login normal: rodar ele inteiro de uma vez deixa o banco no estado
+-- final, tanto em projeto novo quanto em projeto que já estava no ar.
+-- Depois de rodar, o organizador entra em /admin e toca em "Ativar meu
+-- admin" (primeiro admin), e só então liga "Allow new users to sign up"
+-- no Supabase Auth para os amigos criarem conta e pedirem admin.
 -- ============================================================================
 
 -- ----------------------------------------------------------------------------
@@ -53,6 +62,8 @@ create table if not exists public.peladas (
 create table if not exists public.attendance (
   player_id text primary key references public.players (id) on delete cascade,
   confirmed boolean not null default false,
+  status text not null default 'pending'
+    check (status in ('confirmed', 'absent', 'pending')),
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
@@ -187,3 +198,322 @@ create policy "visitante atualiza presenca" on public.attendance
 drop policy if exists "admin apaga presenca" on public.attendance;
 create policy "admin apaga presenca" on public.attendance
   for delete to authenticated using (true);
+
+-- Permissões da Data API (necessárias nos projetos novos do Supabase;
+-- as políticas RLS acima continuam decidindo o que cada um pode fazer)
+grant select on public.players, public.matches, public.peladas, public.attendance, public.star_adjustments to anon, authenticated;
+grant insert, update, delete on public.players, public.matches, public.peladas, public.star_adjustments to authenticated;
+grant insert, update on public.attendance to anon, authenticated;
+grant delete on public.attendance to authenticated;
+
+-- ============================================================================
+-- Admins aprovados: pedir para ser admin, com aprovação e limite de 3
+-- (mesmo conteúdo de supabase/migracao-admins.sql)
+-- ============================================================================
+-- ----------------------------------------------------------------------------
+-- Presença: garante a coluna de status (mesmo conteúdo da migração de
+-- ausência, para este arquivo funcionar sozinho)
+-- ----------------------------------------------------------------------------
+
+alter table public.attendance
+  add column if not exists status text;
+
+update public.attendance
+set status = case when confirmed then 'confirmed' else 'pending' end
+where status is null;
+
+alter table public.attendance
+  alter column status set default 'pending';
+
+alter table public.attendance
+  alter column status set not null;
+
+alter table public.attendance
+  drop constraint if exists attendance_status_check;
+alter table public.attendance
+  add constraint attendance_status_check
+  check (status in ('confirmed', 'absent', 'pending'));
+
+-- ----------------------------------------------------------------------------
+-- Tabela de admins e pedidos
+-- ----------------------------------------------------------------------------
+
+create table if not exists public.admins (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  email text not null,
+  status text not null default 'pending'
+    check (status in ('pending', 'approved', 'rejected')),
+  requested_at timestamptz not null default now(),
+  decided_at timestamptz,
+  decided_by uuid references auth.users (id) on delete set null,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+drop trigger if exists admins_touch_updated_at on public.admins;
+create trigger admins_touch_updated_at
+  before update on public.admins
+  for each row execute function public.touch_updated_at();
+
+-- Quem é admin aprovado? Função com security definer para as políticas
+-- consultarem a tabela sem cair em recursão de RLS.
+create or replace function public.is_approved_admin()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.admins
+    where user_id = auth.uid()
+      and status = 'approved'
+  );
+$$;
+
+-- Ainda não há nenhum admin aprovado? Usado só para ativar o primeiro admin.
+create or replace function public.admin_bootstrap_available()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select not exists (
+    select 1 from public.admins where status = 'approved'
+  );
+$$;
+
+-- Limite de 3 admins aprovados no total, valendo mesmo se alguém tentar
+-- aprovar direto pela API.
+create or replace function public.enforce_admin_limit()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if new.status = 'approved'
+     and (tg_op = 'INSERT' or old.status is distinct from 'approved')
+     and (select count(*) from public.admins where status = 'approved') >= 3 then
+    raise exception 'Limite de 3 admins aprovados atingido.';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists admins_enforce_limit on public.admins;
+create trigger admins_enforce_limit
+  before insert or update on public.admins
+  for each row execute function public.enforce_admin_limit();
+
+alter table public.admins enable row level security;
+
+-- Leitura: cada conta vê o próprio pedido; admin aprovado vê todos
+-- (para aprovar/recusar na tela /admin). E-mail de admin não é público.
+drop policy if exists "ve o proprio pedido ou admin ve todos" on public.admins;
+create policy "ve o proprio pedido ou admin ve todos" on public.admins
+  for select to authenticated
+  using (user_id = auth.uid() or public.is_approved_admin());
+
+-- Pedir para ser admin: a conta cria o próprio pedido, sempre pendente,
+-- com o e-mail da própria conta. Exceção única: se ainda não houver
+-- nenhum admin aprovado, a primeira conta pode se registrar já aprovada
+-- (ativação do primeiro admin, feita pelo João logo após a migração).
+drop policy if exists "pede para ser admin" on public.admins;
+create policy "pede para ser admin" on public.admins
+  for insert to authenticated
+  with check (
+    user_id = auth.uid()
+    and email = (auth.jwt() ->> 'email')
+    and (
+      status = 'pending'
+      or (status = 'approved' and public.admin_bootstrap_available())
+    )
+  );
+
+-- Atualizar: admin aprovado aprova/recusa qualquer pedido. A própria conta
+-- pode reenviar um pedido recusado (volta para pendente) e, enquanto não
+-- houver admin aprovado, ativar o próprio admin. Ninguém se aprova sozinho
+-- depois que o primeiro admin existe.
+drop policy if exists "admin decide e dono reenvia" on public.admins;
+create policy "admin decide e dono reenvia" on public.admins
+  for update to authenticated
+  using (public.is_approved_admin() or user_id = auth.uid())
+  with check (
+    public.is_approved_admin()
+    or (
+      user_id = auth.uid()
+      and email = (auth.jwt() ->> 'email')
+      and (
+        status = 'pending'
+        or (status = 'approved' and public.admin_bootstrap_available())
+      )
+    )
+  );
+
+-- Apagar pedido/admin: só admin aprovado.
+drop policy if exists "admin apaga pedido" on public.admins;
+create policy "admin apaga pedido" on public.admins
+  for delete to authenticated
+  using (public.is_approved_admin());
+
+grant select, insert, update, delete on public.admins to authenticated;
+grant execute on function public.is_approved_admin() to anon, authenticated;
+grant execute on function public.admin_bootstrap_available() to anon, authenticated;
+
+-- ----------------------------------------------------------------------------
+-- Escrita nas tabelas principais: só admin APROVADO.
+-- Conta pendente/recusada, mesmo autenticada, não escreve nada aqui.
+-- ----------------------------------------------------------------------------
+
+drop policy if exists "admin escreve" on public.players;
+create policy "admin escreve" on public.players
+  for all to authenticated
+  using (public.is_approved_admin())
+  with check (public.is_approved_admin());
+
+drop policy if exists "admin escreve" on public.matches;
+create policy "admin escreve" on public.matches
+  for all to authenticated
+  using (public.is_approved_admin())
+  with check (public.is_approved_admin());
+
+drop policy if exists "admin escreve" on public.peladas;
+create policy "admin escreve" on public.peladas
+  for all to authenticated
+  using (public.is_approved_admin())
+  with check (public.is_approved_admin());
+
+drop policy if exists "admin escreve" on public.star_adjustments;
+create policy "admin escreve" on public.star_adjustments
+  for all to authenticated
+  using (public.is_approved_admin())
+  with check (public.is_approved_admin());
+
+-- ----------------------------------------------------------------------------
+-- Presença: visitante e conta não aprovada só confirmam/desconfirmam
+-- (confirmed/pending), nunca por cima de uma ausência. Marcar/desfazer
+-- ausência e apagar linha é só do admin aprovado.
+-- ----------------------------------------------------------------------------
+
+drop policy if exists "visitante confirma presenca" on public.attendance;
+create policy "visitante confirma presenca" on public.attendance
+  for insert to anon, authenticated
+  with check (status in ('confirmed', 'pending') or public.is_approved_admin());
+
+drop policy if exists "visitante atualiza presenca" on public.attendance;
+create policy "visitante atualiza presenca" on public.attendance
+  for update to anon, authenticated
+  using (status in ('confirmed', 'pending') or public.is_approved_admin())
+  with check (status in ('confirmed', 'pending') or public.is_approved_admin());
+
+drop policy if exists "admin apaga presenca" on public.attendance;
+drop policy if exists "admin escreve presenca" on public.attendance;
+create policy "admin escreve presenca" on public.attendance
+  for all to authenticated
+  using (public.is_approved_admin())
+  with check (public.is_approved_admin());
+
+-- Permissões da Data API (as políticas acima decidem o que cada um pode).
+grant select on public.players, public.matches, public.peladas, public.attendance, public.star_adjustments to anon, authenticated;
+grant insert, update, delete on public.players, public.matches, public.peladas, public.star_adjustments to authenticated;
+grant insert, update on public.attendance to anon, authenticated;
+grant delete on public.attendance to authenticated;
+
+-- ============================================================================
+-- Login normal: vínculo conta -> jogador e presença só do próprio nome
+-- (mesmo conteúdo de supabase/migracao-login.sql)
+-- ============================================================================
+create table if not exists public.profiles (
+  user_id uuid primary key references auth.users (id) on delete cascade,
+  email text not null,
+  player_id text not null unique references public.players (id) on delete cascade,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+drop trigger if exists profiles_touch_updated_at on public.profiles;
+create trigger profiles_touch_updated_at
+  before update on public.profiles
+  for each row execute function public.touch_updated_at();
+
+alter table public.profiles enable row level security;
+
+-- Leitura: a própria conta vê o vínculo dela; admin aprovado vê todos
+-- (para desfazer vínculo errado). Não é público: e-mail não vaza para a galera.
+drop policy if exists "ve o proprio vinculo ou admin ve todos" on public.profiles;
+create policy "ve o proprio vinculo ou admin ve todos" on public.profiles
+  for select to authenticated
+  using (user_id = auth.uid() or public.is_approved_admin());
+
+-- Vincular/trocar: só a própria conta, com o e-mail dela. A unicidade de
+-- player_id impede duas contas no mesmo jogador.
+drop policy if exists "vincula o proprio jogador" on public.profiles;
+create policy "vincula o proprio jogador" on public.profiles
+  for insert to authenticated
+  with check (user_id = auth.uid() and email = (auth.jwt() ->> 'email'));
+
+drop policy if exists "troca o proprio vinculo" on public.profiles;
+create policy "troca o proprio vinculo" on public.profiles
+  for update to authenticated
+  using (user_id = auth.uid() or public.is_approved_admin())
+  with check (
+    public.is_approved_admin()
+    or (user_id = auth.uid() and email = (auth.jwt() ->> 'email'))
+  );
+
+-- Desvincular: a própria conta ou o admin aprovado.
+drop policy if exists "desvincula o proprio ou admin" on public.profiles;
+create policy "desvincula o proprio ou admin" on public.profiles
+  for delete to authenticated
+  using (user_id = auth.uid() or public.is_approved_admin());
+
+grant select, insert, update, delete on public.profiles to authenticated;
+
+-- ----------------------------------------------------------------------------
+-- Presença do usuário logado: se a conta tem jogador vinculado, ela só
+-- escreve a presença dele (confirmar/desconfirmar). Sem vínculo, vale a
+-- regra do visitante. Ausência continua só do admin aprovado, e o visitante
+-- sem login continua confirmando pelo link como antes.
+-- ----------------------------------------------------------------------------
+
+create or replace function public.can_write_attendance(target_player_id text)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select
+    auth.uid() is null
+    or public.is_approved_admin()
+    or not exists (select 1 from public.profiles where user_id = auth.uid())
+    or exists (
+      select 1 from public.profiles
+      where user_id = auth.uid() and player_id = target_player_id
+    );
+$$;
+
+grant execute on function public.can_write_attendance(text) to anon, authenticated;
+
+drop policy if exists "visitante confirma presenca" on public.attendance;
+create policy "visitante confirma presenca" on public.attendance
+  for insert to anon, authenticated
+  with check (
+    (status in ('confirmed', 'pending') and public.can_write_attendance(player_id))
+    or public.is_approved_admin()
+  );
+
+drop policy if exists "visitante atualiza presenca" on public.attendance;
+create policy "visitante atualiza presenca" on public.attendance
+  for update to anon, authenticated
+  using (
+    (status in ('confirmed', 'pending') and public.can_write_attendance(player_id))
+    or public.is_approved_admin()
+  )
+  with check (
+    (status in ('confirmed', 'pending') and public.can_write_attendance(player_id))
+    or public.is_approved_admin()
+  );

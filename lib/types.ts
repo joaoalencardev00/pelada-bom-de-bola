@@ -1,5 +1,14 @@
 export type TeamId = 'a' | 'b'
 
+/**
+ * Presença para a próxima pelada: confirmado, ausente (faltou, marcado pelo
+ * admin na hora do jogo) ou pendente (sem resposta ainda).
+ */
+export type AttendanceStatus = 'confirmed' | 'absent' | 'pending'
+
+/** Só confirmado/ausente são guardados; quem não está no mapa está pendente. */
+export type AttendanceMarks = Record<string, Exclude<AttendanceStatus, 'pending'>>
+
 export const POSICOES = ['Goleiro', 'Defensor', 'Meia', 'Atacante'] as const
 export type Posicao = (typeof POSICOES)[number]
 

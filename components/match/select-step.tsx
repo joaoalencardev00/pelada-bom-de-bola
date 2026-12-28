@@ -2,7 +2,7 @@
 
 import { useRouter } from 'next/navigation'
 import { useMemo, useState } from 'react'
-import { ArrowRight, Check, UserPlus, UsersRound } from 'lucide-react'
+import { ArrowRight, Check, UserCheck, UserPlus, UserX, UsersRound } from 'lucide-react'
 import { PlayerFormSheet } from '@/components/roster/player-form-sheet'
 import { EmptyState } from '@/components/ui/empty-state'
 import { StickyFooter } from '@/components/ui/sticky-footer'
@@ -13,7 +13,8 @@ import { FlowHeader } from './flow-header'
 
 export function SelectStep() {
   const router = useRouter()
-  const { players, ongoing, confirmedIds, toggleSelected, buildTeams, addPlayer, isAdmin } = useStats()
+  const { players, ongoing, confirmedIds, absentIds, setAttendance, toggleSelected, buildTeams, addPlayer, isAdmin } =
+    useStats()
   const [addOpen, setAddOpen] = useState(false)
 
   const roster = useMemo(
@@ -35,8 +36,9 @@ export function SelectStep() {
       </h1>
       <p className="mt-2 max-w-[42ch] text-[14.5px] leading-relaxed text-subtle">
         Toque em quem vai jogar. Se aparecer alguém novo, cadastre na hora.
-        {confirmedIds.length > 0
-          ? ' Quem confirmou presença já entrou selecionado.'
+        {confirmedIds.length > 0 ? ' Quem confirmou presença já entrou selecionado.' : ''}
+        {absentIds.length > 0
+          ? ' Quem está marcado como ausente não entra no sorteio; se chegar, toque em “Chegou”.'
           : ''}
       </p>
 
@@ -64,15 +66,48 @@ export function SelectStep() {
       ) : (
         <ul className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
           {roster.map((player) => {
-            const active = selected.includes(player.id)
+            const isAbsent = absentIds.includes(player.id)
+            const active = !isAbsent && selected.includes(player.id)
+            const name = displayName(player)
+            if (isAbsent) {
+              return (
+                <li
+                  key={player.id}
+                  className="rounded-2xl bg-red-50 p-2 opacity-80 shadow-card ring-1 ring-red-200"
+                >
+                  <p className="flex min-h-9 items-center gap-2 px-1.5 text-[14px] font-bold text-ink">
+                    <UserX className="size-4 shrink-0 text-red-700" aria-hidden="true" />
+                    <span className="truncate line-through decoration-red-400 decoration-2">{name}</span>
+                    <span className="ml-auto shrink-0 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-red-700">
+                      ausente
+                    </span>
+                  </p>
+                  {isAdmin ? (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAttendance(player.id, 'confirmed')
+                        toggleSelected(player.id)
+                      }}
+                      aria-label={`${name} chegou: tirar de ausente e selecionar`}
+                      className="mt-1 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl bg-brand text-[12.5px] font-bold text-white transition hover:brightness-110 active:scale-95"
+                    >
+                      <UserCheck className="size-4" aria-hidden="true" />
+                      Chegou
+                    </button>
+                  ) : null}
+                </li>
+              )
+            }
             return (
-              <li key={player.id}>
+              <li key={player.id} className="relative">
                 <button
                   type="button"
                   aria-pressed={active}
                   onClick={() => toggleSelected(player.id)}
                   className={cn(
                     'flex h-13 w-full items-center gap-2.5 rounded-2xl px-3.5 text-left text-[14.5px] font-bold transition active:scale-[0.98]',
+                          isAdmin && 'pr-13',
                     active
                       ? 'gradient-primary text-white shadow-card'
                       : 'bg-card text-ink shadow-card ring-1 ring-border/70 hover:bg-sky/60',
@@ -87,8 +122,22 @@ export function SelectStep() {
                   >
                     <Check className="size-3" strokeWidth={3.5} />
                   </span>
-                  <span className="truncate">{displayName(player)}</span>
+                  <span className="truncate">{name}</span>
                 </button>
+                {isAdmin ? (
+                  <button
+                    type="button"
+                    aria-label={`Marcar ${name} como ausente: faltou`}
+                    title="Faltou"
+                    onClick={() => setAttendance(player.id, 'absent')}
+                    className={cn(
+                      'absolute right-1.5 top-1/2 grid size-10 -translate-y-1/2 place-items-center rounded-full transition active:scale-90',
+                      active ? 'bg-white/15 text-white' : 'bg-red-50 text-red-700 ring-1 ring-red-200',
+                    )}
+                  >
+                    <UserX className="size-4" aria-hidden="true" />
+                  </button>
+                ) : null}
               </li>
             )
           })}
