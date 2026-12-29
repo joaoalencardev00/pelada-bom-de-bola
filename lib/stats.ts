@@ -1,5 +1,5 @@
 import { formatLongDate, plural } from './format'
-import type { Match, MatchEvent, MatchTeam, Player, TeamId } from './types'
+import type { Match, MatchEvent, MatchTeam, PenaltyKick, Player, TeamId } from './types'
 
 export interface Score {
   a: number
@@ -28,6 +28,47 @@ export function winnerId(events: MatchEvent[]): TeamId | null {
   const score = eventScore(events)
   if (score.a === score.b) return null
   return score.a > score.b ? 'a' : 'b'
+}
+
+/** Placar dos pênaltis (só cobranças convertidas). Não entra na artilharia. */
+export function penaltyScore(kicks: PenaltyKick[] | undefined): Score {
+  const score: Score = { a: 0, b: 0 }
+  for (const kick of kicks ?? []) if (kick.scored) score[kick.teamId] += 1
+  return score
+}
+
+/**
+ * Vencedor da disputa de pênaltis: melhor de 3 cobranças por time, com
+ * decisão antecipada quando o outro não alcança mais; empatado após 3 de
+ * cada, morte súbita em pares (só decide com o mesmo número de cobranças).
+ */
+export function penaltyWinnerId(kicks: PenaltyKick[] | undefined): TeamId | null {
+  const list = kicks ?? []
+  const taken: Score = { a: 0, b: 0 }
+  for (const kick of list) taken[kick.teamId] += 1
+  const goals = penaltyScore(list)
+  if (taken.a <= 3 && taken.b <= 3) {
+    if (goals.a > goals.b + (3 - taken.b)) return 'a'
+    if (goals.b > goals.a + (3 - taken.a)) return 'b'
+    return null
+  }
+  if (taken.a === taken.b && goals.a !== goals.b) return goals.a > goals.b ? 'a' : 'b'
+  return null
+}
+
+/** Próximo time a bater nos pênaltis (alternado, começando pelo time A). */
+export function nextPenaltyTeam(kicks: PenaltyKick[] | undefined): TeamId {
+  const taken: Score = { a: 0, b: 0 }
+  for (const kick of kicks ?? []) taken[kick.teamId] += 1
+  return taken.a <= taken.b ? 'a' : 'b'
+}
+
+/**
+ * Vencedor da partida: pelo placar; empatado, pelos pênaltis quando houve
+ * disputa. É este vencedor que vale para fila, tabela, vitórias e ranking.
+ */
+export function matchWinnerId(match: Pick<Match, 'events' | 'penalties'>): TeamId | null {
+  return winnerId(match.events) ?? penaltyWinnerId(match.penalties)
 }
 
 export interface PlayerHighlight {
@@ -74,15 +115,21 @@ function topOf(tally: Map<string, PlayerHighlight>): PlayerHighlight | null {
 
 export interface DayHighlights {
   score: Score
+  penalties: Score | null
   winner: MatchTeam | null
   topScorer: PlayerHighlight | null
   topAssist: PlayerHighlight | null
 }
 
-export function computeDayHighlights(events: MatchEvent[], teams: [MatchTeam, MatchTeam]): DayHighlights {
-  const winner = winnerId(events)
+export function computeDayHighlights(
+  events: MatchEvent[],
+  teams: [MatchTeam, MatchTeam],
+  penalties?: PenaltyKick[],
+): DayHighlights {
+  const winner = winnerId(events) ?? penaltyWinnerId(penalties)
   return {
     score: eventScore(events),
+    penalties: penalties && penalties.length > 0 ? penaltyScore(penalties) : null,
     winner: winner ? getTeam(teams, winner) : null,
     topScorer: topOf(goalTally(events)),
     topAssist: topOf(assistTally(events)),
@@ -139,7 +186,7 @@ export function computeRecords(matches: Match[]): Records {
       if (event.assistId && event.assistName) bump(assists, event.assistId, event.assistName)
     }
 
-    const champion = winnerId(match.events)
+    const champion = matchWinnerId(match)
     const score = eventScore(match.events)
     if (champion) {
       for (const player of getTeam(match.teams, champion).roster) {
@@ -183,7 +230,7 @@ export function aggregatePlayers(players: Player[], matches: Match[]): Record<st
   }
 
   for (const match of matches) {
-    const champion = winnerId(match.events)
+    const champion = matchWinnerId(match)
     for (const team of match.teams) {
       for (const member of team.roster) {
         const row = totals[member.id]
@@ -233,7 +280,7 @@ export function buildRanking(matches: Match[]): RankingRow[] {
   const ordered = [...matches].sort((x, y) => x.endedAt - y.endedAt)
 
   for (const match of ordered) {
-    const champion = winnerId(match.events)
+    const champion = matchWinnerId(match)
     for (const team of match.teams) {
       for (const member of team.roster) {
         const row = ensure(member.id, member.name)
@@ -279,7 +326,7 @@ export function buildSeasonRanking(matches: Match[]): SeasonRankingRow[] {
 }
 
 export function buildShareText(match: Match): string {
-  const highlights = computeDayHighlights(match.events, match.teams)
+  const highlights = computeDayHighlights(match.events, match.teams, match.penalties)
   const [teamA, teamB] = match.teams
   const lines = [
     `⚽ *Pelada Bom de Bola!* — ${formatLongDate(match.endedAt)}`,
@@ -287,6 +334,9 @@ export function buildShareText(match: Match): string {
     `*${teamLabel(teamA)} ${highlights.score.a} x ${highlights.score.b} ${teamLabel(teamB)}*`,
   ]
   if (match.pelada) lines.push(`${match.pelada.name} · Jogo ${match.pelada.number}`)
+  if (highlights.penalties) {
+    lines.push(`🥅 Pênaltis: *${highlights.penalties.a} x ${highlights.penalties.b}*`)
+  }
   lines.push('')
   if (highlights.winner) lines.push(`🏆 Melhor time do dia: *${teamLabel(highlights.winner)}*`)
   else lines.push('🤝 Empate no placar')

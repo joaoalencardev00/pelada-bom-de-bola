@@ -3,9 +3,10 @@
 import { useEffect, useMemo, useState } from 'react'
 import { ArrowRight, Check, Shuffle } from 'lucide-react'
 import { StickyFooter } from '@/components/ui/sticky-footer'
+import { StrengthSpread } from '@/components/ui/strength-spread'
 import { plural } from '@/lib/format'
-import { defaultTeamName, type DraftDrawPick, type DraftTeam } from '@/lib/pelada'
-import { POSICAO_SIGLA, type Posicao } from '@/lib/types'
+import { defaultTeamName, draftTeamStrength, type DraftDrawPick, type DraftPlayer, type DraftTeam } from '@/lib/pelada'
+import { compareByPosition, POSICAO_SIGLA, type Posicao } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 const FIRST_PICK_MS = 520
@@ -21,11 +22,13 @@ const POSITION_GROUP: Record<Posicao, string> = {
 interface PeladaDrawStepProps {
   teams: DraftTeam[]
   order: DraftDrawPick[]
+  goalkeepers?: DraftPlayer[]
+  reserves?: DraftPlayer[]
   onRedraw: () => void
   onConfirm: () => void
 }
 
-export function PeladaDrawStep({ teams, order, onRedraw, onConfirm }: PeladaDrawStepProps) {
+export function PeladaDrawStep({ teams, order, goalkeepers = [], reserves = [], onRedraw, onConfirm }: PeladaDrawStepProps) {
   const total = order.length
   const [revealed, setRevealed] = useState(0)
 
@@ -81,9 +84,9 @@ export function PeladaDrawStep({ teams, order, onRedraw, onConfirm }: PeladaDraw
         Sorteio dos jogadores
       </h1>
       <p className="mt-2 max-w-[48ch] text-[14.5px] leading-relaxed text-subtle">
-        Os goleiros são fixos: um em cada time, sem sorteio. O sorteio distribui as posições de linha em rodadas —
-        primeiro defensores, depois meias, atacantes e, no fim, quem está sem posição. Em cada rodada todos os times
-        entram em ordem sorteada e recebem um jogador.
+        Goleiros não são de ninguém: ficam fora do sorteio como coringas, revezando para quem está em
+        quadra. A revelação mostra as posições de linha em rodadas — defensores, meias, atacantes e quem
+        está sem posição — buscando a menor diferença de estrelas entre os times.
       </p>
 
       <section
@@ -99,7 +102,7 @@ export function PeladaDrawStep({ teams, order, onRedraw, onConfirm }: PeladaDraw
                   ? `Sorteando ${POSITION_GROUP[current.posicao]}`
                   : 'Sorteando os demais'
                 : fixedIds.size > 0
-                  ? 'Goleiros fixos'
+                  ? 'Embaralhando'
                   : 'Embaralhando'}
           </span>
           <span className="text-white/80 tabular-nums">
@@ -128,7 +131,7 @@ export function PeladaDrawStep({ teams, order, onRedraw, onConfirm }: PeladaDraw
               </>
             ) : (
               <p className="text-[15px] font-semibold leading-snug text-white/75">
-                {done ? 'Times definidos com os goleiros fixos.' : 'Sorteando o primeiro nome…'}
+                {done ? 'Times definidos. Goleiros coringas, sem time.' : 'Sorteando o primeiro nome…'}
               </p>
             )}
           </div>
@@ -153,6 +156,8 @@ export function PeladaDrawStep({ teams, order, onRedraw, onConfirm }: PeladaDraw
         <span>{plural(teams.length, 'time', 'times')}</span>
       </div>
 
+      {done ? <StrengthSpread className="mt-3" rosters={teams.map((team) => team.roster)} /> : null}
+
       <div className="mt-3 grid gap-3 sm:grid-cols-2">
         {teams.map((team, index) => {
           const isA = index % 2 === 0
@@ -171,12 +176,22 @@ export function PeladaDrawStep({ teams, order, onRedraw, onConfirm }: PeladaDraw
                 )}
               >
                 <span className="truncate text-[15px] font-extrabold text-white">{label}</span>
-                <span className="rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] font-bold text-white tabular-nums">
-                  {filled}/{team.roster.length}
+                <span className="flex shrink-0 items-center gap-1.5">
+                  {done ? (
+                    <span className="rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] font-bold text-white tabular-nums">
+                      Força {draftTeamStrength(team.roster)}
+                    </span>
+                  ) : null}
+                  <span className="rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] font-bold text-white tabular-nums">
+                    {filled}/{team.roster.length}
+                  </span>
                 </span>
               </header>
               <ol className="divide-y divide-border">
-                {team.roster.map((member) => {
+                {(done
+                  ? [...team.roster].sort((a, b) => compareByPosition(a, b, a.name, b.name))
+                  : team.roster
+                ).map((member) => {
                   const position = positionByPlayer.get(member.id) ?? Infinity
                   const isFixed = fixedIds.has(member.id)
                   const isRevealed = isFixed || position < shown
@@ -189,11 +204,7 @@ export function PeladaDrawStep({ teams, order, onRedraw, onConfirm }: PeladaDraw
                             <Check className="size-3" aria-hidden="true" />
                           </span>
                           <span className="truncate text-[14px] font-semibold text-ink">{member.name}</span>
-                          {isFixed ? (
-                            <span className="ml-auto shrink-0 text-[10px] font-bold uppercase tracking-[0.08em] text-subtle/70">
-                              Fixo
-                            </span>
-                          ) : null}
+
                           {member.posicao ? (
                             <span
                               className={cn(
@@ -220,6 +231,23 @@ export function PeladaDrawStep({ teams, order, onRedraw, onConfirm }: PeladaDraw
           )
         })}
       </div>
+
+      {goalkeepers.length > 0 || reserves.length > 0 ? (
+        <section aria-label="Goleiros coringas e reservas" className="mt-3 rounded-[24px] bg-card p-4 shadow-card sm:p-5">
+          {goalkeepers.length > 0 ? (
+            <p className="text-[13.5px] leading-snug text-subtle">
+              <span className="font-extrabold text-navy">Goleiros coringas (de ninguém):</span>{' '}
+              {goalkeepers.map((gk) => gk.name).join(', ')} — revezam para os dois lados.
+            </p>
+          ) : null}
+          {reserves.length > 0 ? (
+            <p className="mt-2 text-[13.5px] leading-snug text-subtle">
+              <span className="font-extrabold text-navy">Reservas de fora:</span>{' '}
+              {reserves.map((player) => player.name).join(', ')}
+            </p>
+          ) : null}
+        </section>
+      ) : null}
 
       <StickyFooter>
         {done ? (

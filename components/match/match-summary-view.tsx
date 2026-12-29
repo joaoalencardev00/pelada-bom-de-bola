@@ -53,7 +53,7 @@ export function MatchSummaryView({ matchId }: { matchId: string }) {
     )
   }
 
-  const highlights = computeDayHighlights(match.events, match.teams)
+  const highlights = computeDayHighlights(match.events, match.teams, match.penalties)
   const [teamA, teamB] = match.teams
   const pelada = match.pelada
   const peladaExists = pelada ? peladas.some((item) => item.id === pelada.id) : false
@@ -163,6 +163,21 @@ export function MatchSummaryView({ matchId }: { matchId: string }) {
                 </span>
               )}
             </div>
+
+            {highlights.penalties ? (
+              <p className="mt-3 text-center text-[13px] font-bold text-white/85">
+                Pênaltis: {highlights.penalties.a} x {highlights.penalties.b}
+                {match.decidedBy === 'penalties' ? ' · decidido nos pênaltis' : ''}
+              </p>
+            ) : match.decidedBy === 'goals' ? (
+              <p className="mt-3 text-center text-[13px] font-bold text-white/85">
+                Decidido por 2 gols primeiro
+              </p>
+            ) : match.decidedBy === 'time' ? (
+              <p className="mt-3 text-center text-[13px] font-bold text-white/85">
+                Decidido no tempo: quem estava vencendo ficou
+              </p>
+            ) : null}
 
             {highlights.topScorer || highlights.topAssist ? (
               <div className="mt-5 grid grid-cols-2 gap-2.5">

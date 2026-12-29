@@ -3,16 +3,18 @@
 import { ArrowLeftRight, Pencil, Play, Shuffle } from 'lucide-react'
 import { StarRating } from '@/components/ui/star-rating'
 import { StickyFooter } from '@/components/ui/sticky-footer'
+import { StrengthSpread } from '@/components/ui/strength-spread'
 import { plural } from '@/lib/format'
 import { teamLabel } from '@/lib/stats'
 import { useStats } from '@/lib/store'
-import { playerNivel, type MatchTeam } from '@/lib/types'
+import { compareByPosition, playerNivel, type MatchTeam } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { FlowHeader } from './flow-header'
 
 export function TeamsStep() {
   const { ongoing, players, setSetupStep, randomizeTeams, movePlayer, renameTeam, startLive } = useStats()
   const nivelById = new Map(players.map((player) => [player.id, playerNivel(player)]))
+  const posicaoById = new Map(players.map((player) => [player.id, player.posicao]))
   if (!ongoing) return null
 
   const [teamA, teamB] = ongoing.teams
@@ -37,12 +39,28 @@ export function TeamsStep() {
         </span>
       </div>
 
+      <StrengthSpread
+        className="mt-3"
+        rosters={ongoing.teams.map((team) =>
+          team.roster.map((member) => ({ nivel: nivelById.get(member.id) })),
+        )}
+      />
+
+      {ongoing.goalkeepers && ongoing.goalkeepers.length > 0 ? (
+        <p className="mt-3 rounded-[20px] bg-card px-4 py-3 text-[13px] leading-snug text-subtle shadow-card">
+          <span className="font-extrabold text-navy">Goleiros coringas (de ninguém):</span>{' '}
+          {ongoing.goalkeepers.map((gk) => gk.name).join(', ')} — revezam para os dois lados, fora da
+          conta dos times.
+        </p>
+      ) : null}
+
       <div className="mt-3 space-y-4">
         {ongoing.teams.map((team) => (
           <TeamPanel
             key={team.id}
             team={team}
             nivelById={nivelById}
+            posicaoById={posicaoById}
             onRename={(name) => renameTeam(team.id, name)}
             onMove={movePlayer}
           />
@@ -58,7 +76,7 @@ export function TeamsStep() {
         Sortear times equilibrados
       </button>
       <p className="mt-2 text-center text-[12px] leading-snug text-subtle">
-        O sorteio equilibra os times pelo nível de cada jogador (1 a 5, no elenco).
+        O sorteio busca a divisão mais equilibrada possível na soma das estrelas de cada time.
       </p>
 
       <StickyFooter>
@@ -84,11 +102,12 @@ export function TeamsStep() {
 interface TeamPanelProps {
   team: MatchTeam
   nivelById: Map<string, number>
+  posicaoById: Map<string, string | undefined>
   onRename: (name: string) => void
   onMove: (playerId: string) => void
 }
 
-function TeamPanel({ team, nivelById, onRename, onMove }: TeamPanelProps) {
+function TeamPanel({ team, nivelById, posicaoById, onRename, onMove }: TeamPanelProps) {
   const isA = team.id === 'a'
   const label = teamLabel(team)
   const strength = team.roster.reduce((sum, member) => sum + (nivelById.get(member.id) ?? playerNivel({})), 0)
@@ -129,7 +148,16 @@ function TeamPanel({ team, nivelById, onRename, onMove }: TeamPanelProps) {
         </p>
       ) : (
         <ul className="divide-y divide-border">
-          {team.roster.map((player) => (
+          {[...team.roster]
+            .sort((a, b) =>
+              compareByPosition(
+                { posicao: posicaoById.get(a.id) },
+                { posicao: posicaoById.get(b.id) },
+                a.name,
+                b.name,
+              ),
+            )
+            .map((player) => (
             <li key={player.id}>
               <button
                 type="button"

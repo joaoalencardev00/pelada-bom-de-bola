@@ -1,5 +1,5 @@
 import { plural } from './format'
-import { eventScore, winnerId } from './stats'
+import { eventScore, matchWinnerId } from './stats'
 import { NIVEL_MAX, NIVEL_MIN, playerNivel, type Match, type Player } from './types'
 
 export interface StarSuggestion {
@@ -65,7 +65,7 @@ export function suggestStars(matches: Match[], players: Player[]): StarSuggestio
   }
 
   for (const match of matches) {
-    const winner = winnerId(match.events)
+    const winner = matchWinnerId(match)
     const score = eventScore(match.events)
     for (const team of match.teams) {
       for (const member of team.roster) {

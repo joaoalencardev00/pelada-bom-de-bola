@@ -1,4 +1,4 @@
-import type { MatchTimer } from './types'
+import { TIMER_TARGET_MS, type MatchTimer } from './types'
 
 const WEEKDAYS = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb']
 const WEEKDAYS_LONG = ['domingo', 'segunda', 'terça', 'quarta', 'quinta', 'sexta', 'sábado']
@@ -83,4 +83,13 @@ export function currentElapsedMs(timer: MatchTimer, now: number = Date.now()): n
 
 export function currentMinute(timer: MatchTimer, now: number = Date.now()): number {
   return Math.max(1, Math.floor(currentElapsedMs(timer, now) / 60000) + 1)
+}
+
+export function timerTargetMs(timer: MatchTimer): number {
+  return timer.targetMs && timer.targetMs > 0 ? timer.targetMs : TIMER_TARGET_MS
+}
+
+/** Tempo restante até o alvo; negativo = já passou (acréscimos). */
+export function timerRemainingMs(timer: MatchTimer, now: number = Date.now()): number {
+  return timerTargetMs(timer) - currentElapsedMs(timer, now)
 }

@@ -8,6 +8,7 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { StickyFooter } from '@/components/ui/sticky-footer'
 import { displayName, plural } from '@/lib/format'
 import { useStats } from '@/lib/store'
+import { compareByPosition } from '@/lib/types'
 import { cn } from '@/lib/utils'
 import { FlowHeader } from './flow-header'
 
@@ -19,13 +20,14 @@ export function SelectStep() {
 
   const roster = useMemo(
     () =>
-      [...players].sort((a, b) =>
-        displayName(a).localeCompare(displayName(b), 'pt-BR', { sensitivity: 'base' }),
-      ),
+      [...players].sort((a, b) => compareByPosition(a, b, displayName(a), displayName(b))),
     [players],
   )
   const selected = ongoing?.selectedIds ?? []
-  const canContinue = selected.length >= 2
+  const selectedPlayers = players.filter((player) => selected.includes(player.id))
+  const lineCount = selectedPlayers.filter((player) => player.posicao !== 'Goleiro').length
+  const goalkeeperCount = selectedPlayers.length - lineCount
+  const canContinue = lineCount >= 2
 
   return (
     <div className="pb-36">
@@ -160,11 +162,11 @@ export function SelectStep() {
       </button>
 
       <StickyFooter>
-        {!canContinue ? (
-          <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
-            Selecione pelo menos 2 jogadores para montar os times.
-          </p>
-        ) : null}
+        <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
+          {canContinue
+            ? `${lineCount} de linha = 2 times de ${Math.floor(lineCount / 2)}${lineCount % 2 ? ' e 1 a mais em um deles' : ''}${goalkeeperCount ? ` · ${goalkeeperCount} ${goalkeeperCount === 1 ? 'goleiro coringa' : 'goleiros coringas'}, de ninguém` : ''}`
+            : 'Selecione pelo menos 2 jogadores de linha (goleiros não entram na conta).'}
+        </p>
         <button
           type="button"
           disabled={!canContinue}

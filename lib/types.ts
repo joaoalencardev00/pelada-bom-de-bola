@@ -9,6 +9,13 @@ export type AttendanceStatus = 'confirmed' | 'absent' | 'pending'
 /** Só confirmado/ausente são guardados; quem não está no mapa está pendente. */
 export type AttendanceMarks = Record<string, Exclude<AttendanceStatus, 'pending'>>
 
+/**
+ * Conferência de pagamento da próxima pelada: só quem pagou entra no mapa
+ * (id -> true). É marcação do admin, separada da presença: quem pagou e
+ * faltou continua marcado como pago.
+ */
+export type PaymentMarks = Record<string, true>
+
 export const POSICOES = ['Goleiro', 'Defensor', 'Meia', 'Atacante'] as const
 export type Posicao = (typeof POSICOES)[number]
 
@@ -17,6 +24,43 @@ export const POSICAO_SIGLA: Record<Posicao, string> = {
   Defensor: 'DEF',
   Meia: 'MEI',
   Atacante: 'ATA',
+}
+
+/**
+ * Ordem natural do campo para listar elencos: goleiro, defesa, meio, ataque.
+ * Posição vazia ou desconhecida vai para o fim, sem sumir ninguém.
+ */
+export const POSICAO_ORDEM: Record<string, number> = {
+  Goleiro: 0,
+  Defensor: 1,
+  Zagueiro: 1,
+  Lateral: 1,
+  Meia: 2,
+  'Meio-campo': 2,
+  Volante: 2,
+  Atacante: 3,
+  Ponta: 3,
+  Centroavante: 3,
+}
+
+export function posicaoOrdem(posicao?: string | null): number {
+  return posicao ? (POSICAO_ORDEM[posicao] ?? 4) : 4
+}
+
+/**
+ * Compara dois jogadores por posição e, dentro da mesma posição, pelo nome
+ * exibido em ordem alfabética. Só ordenação de exibição; não altera dados.
+ */
+export function compareByPosition(
+  a: { posicao?: string | null },
+  b: { posicao?: string | null },
+  nameA: string,
+  nameB: string,
+): number {
+  const byPosition = posicaoOrdem(a.posicao) - posicaoOrdem(b.posicao)
+  return byPosition !== 0
+    ? byPosition
+    : nameA.localeCompare(nameB, 'pt-BR', { sensitivity: 'base' })
 }
 
 export const NIVEL_MIN = 1
@@ -70,6 +114,20 @@ export interface MatchEvent {
   createdAt: number
 }
 
+export interface PenaltyKick {
+  id: string
+  teamId: TeamId
+  scored: boolean
+  playerId?: string | null
+  playerName?: string | null
+  createdAt: number
+}
+
+export type MatchDecidedBy = 'goals' | 'time' | 'penalties' | 'manual'
+
+/** Meta de gols do modo pelada: quem fizer 2 primeiro ganha e fica. */
+export const PELADA_GOAL_TARGET = 2
+
 export interface MatchPeladaInfo {
   id: string
   name: string
@@ -84,6 +142,12 @@ export interface Match {
   teams: [MatchTeam, MatchTeam]
   events: MatchEvent[]
   durationSeconds: number
+  /** Cobranças de pênaltis quando o jogo da pelada empatou no tempo. Não contam como gol. */
+  penalties?: PenaltyKick[]
+  /** Como o jogo foi decidido (2 gols, tempo, pênaltis ou encerramento manual). */
+  decidedBy?: MatchDecidedBy
+  /** Goleiros coringas que estavam disponíveis no jogo. */
+  goalkeepers?: TeamPlayer[]
   /** Presente quando a partida foi um dos jogos de uma pelada. */
   pelada?: MatchPeladaInfo
 }
@@ -109,6 +173,10 @@ export interface Pelada {
   name: string
   createdAt: number
   teams: PeladaTeam[]
+  /** Goleiros coringas: não são de nenhum time, revezam para quem está em quadra. */
+  goalkeepers?: TeamPlayer[]
+  /** Formação escolhida na montagem (equipes x pessoas de linha por equipe). */
+  formation?: { teams: number; perTeam: number; reserves: number }
   /**
    * Jogos já disputados, na ordem em que aconteceram. A fila de quem entra em
    * campo é derivada destes resultados (regra "quem ganha fica").
@@ -118,9 +186,18 @@ export interface Pelada {
   finishedAt: number | null
 }
 
+export const TIMER_TARGET_MS = 10 * 60 * 1000
+
 export interface MatchTimer {
+  /** Tempo já acumulado antes do trecho atual (ms). */
   elapsedMs: number
+  /**
+   * Marco de quando o trecho atual começou, em ms epoch do relógio do
+   * servidor (corrigido pelo desvio do aparelho). null = pausado.
+   */
   runningSince: number | null
+  /** Duração alvo da partida (padrão 10 minutos). Ausente em dados antigos. */
+  targetMs?: number
 }
 
 export interface OngoingPelada {
@@ -139,8 +216,14 @@ export interface OngoingMatch {
   selectedIds: string[]
   teams: [MatchTeam, MatchTeam]
   events: MatchEvent[]
+  /** Cobranças de pênaltis em andamento (empate no tempo, modo pelada). */
+  penalties?: PenaltyKick[]
+  /** Goleiros coringas do jogo: jogam para os dois lados, sem pertencer a time. */
+  goalkeepers?: TeamPlayer[]
   startedAt: number | null
   timer: MatchTimer
+  /** Última alteração do jogo ao vivo (ms epoch), para sincronizar entre aparelhos. */
+  updatedAt?: number
   /** Preenchido quando o jogo em andamento pertence a uma pelada. */
   pelada: OngoingPelada | null
 }

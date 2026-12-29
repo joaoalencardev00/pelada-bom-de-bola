@@ -137,6 +137,22 @@ export function PeladaView({ peladaId }: { peladaId: string }) {
           backLabel="Voltar às peladas"
         />
 
+        {pelada.goalkeepers && pelada.goalkeepers.length > 0 ? (
+          <p className="mb-4 rounded-[20px] bg-card px-4 py-3 text-[13px] leading-snug text-subtle shadow-card">
+            <span className="font-extrabold text-navy">Goleiros coringas (de ninguém):</span>{' '}
+            {pelada.goalkeepers.map((gk) => gk.name).join(', ')} — revezam para quem está em quadra.
+            {pelada.formation
+              ? ` Formação: ${pelada.formation.teams} equipes de ${pelada.formation.perTeam}${pelada.formation.reserves ? `, ${pelada.formation.reserves} de reserva` : ''}.`
+              : ''}
+          </p>
+        ) : pelada.formation ? (
+          <p className="mb-4 rounded-[20px] bg-card px-4 py-3 text-[13px] leading-snug text-subtle shadow-card">
+            Formação: {pelada.formation.teams} equipes de {pelada.formation.perTeam}
+            {pelada.formation.reserves ? `, ${pelada.formation.reserves} de reserva` : ''}. Sem goleiro
+            coringa nesta pelada.
+          </p>
+        ) : null}
+
         {champion ? (
           <section
             aria-label="Campeão da pelada"

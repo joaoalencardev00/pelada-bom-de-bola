@@ -1,5 +1,5 @@
 import { plural, uid } from './format'
-import { eventScore } from './stats'
+import { eventScore, matchWinnerId } from './stats'
 import {
   POSICOES,
   playerNivel,
@@ -58,8 +58,8 @@ export function buildPeladaBoard(pelada: Pelada, matches: Match[]): PeladaBoard 
     const match = matchById.get(game.matchId)
     if (!match) continue
 
-    const score = eventScore(match.events)
-    const winner = score.a === score.b ? null : score.a > score.b ? game.homeId : game.awayId
+    const winnerSide = matchWinnerId(match)
+    const winner = winnerSide ? (winnerSide === 'a' ? game.homeId : game.awayId) : null
 
     // Os dois times do jogo saem da fila antes de qualquer coisa (protege contra
     // jogos antigos apagados e reindexados).
@@ -141,11 +141,12 @@ export function computeStandings(pelada: Pelada, matches: Match[]): StandingRow[
     away.goalsFor += score.b
     away.goalsAgainst += score.a
 
-    if (score.a > score.b) {
+    const winnerSide = matchWinnerId(match)
+    if (winnerSide === 'a') {
       home.wins += 1
       home.points += POINTS_WIN
       away.losses += 1
-    } else if (score.b > score.a) {
+    } else if (winnerSide === 'b') {
       away.wins += 1
       away.points += POINTS_WIN
       home.losses += 1
@@ -231,6 +232,35 @@ export interface DraftDrawPick {
 export interface DraftDraw {
   teams: DraftTeam[]
   order: DraftDrawPick[]
+  /** Goleiros coringas: fora dos times, revezam para quem está em quadra. */
+  goalkeepers: DraftPlayer[]
+  /** Jogadores de linha que ficaram de fora/reserva nesta formação. */
+  reserves: DraftPlayer[]
+}
+
+export interface FormationOption {
+  teams: number
+  perTeam: number
+  reserves: number
+}
+
+/**
+ * Possibilidades de formação a partir de quem confirmou de linha (goleiros
+ * fora da conta): quantas equipes e quantas pessoas por equipe, incluindo
+ * quantos ficam de reserva quando a divisão não fecha. Opções sem ninguém de
+ * fora vêm primeiro; depois, menos reservas e equipes mais cheias.
+ */
+export function formationOptions(lineCount: number): FormationOption[] {
+  if (lineCount < 4) return []
+  const options: FormationOption[] = []
+  for (let teams = MIN_PELADA_TEAMS; teams <= MAX_PELADA_TEAMS; teams += 1) {
+    const perTeam = Math.floor(lineCount / teams)
+    if (perTeam < 2) continue
+    options.push({ teams, perTeam, reserves: lineCount - teams * perTeam })
+  }
+  return options.sort(
+    (a, b) => a.reserves - b.reserves || b.perTeam - a.perTeam || b.teams - a.teams,
+  )
 }
 
 interface DraftCandidate {
@@ -243,6 +273,213 @@ interface DraftCandidate {
 /** Força somada dos níveis de um time no sorteio. */
 export function draftTeamStrength(roster: { nivel?: number }[]): number {
   return roster.reduce((sum, member) => sum + playerNivel(member), 0)
+}
+
+/**
+ * Diferença de força entre o time mais forte e o mais fraco (soma das
+ * estrelas). 0 = equilíbrio perfeito. É o número que a tela de times mostra
+ * para a galera conferir que o sorteio ficou justo.
+ */
+export function strengthSpread(rosters: { nivel?: number }[][]): number {
+  if (rosters.length < 2) return 0
+  const strengths = rosters.map(draftTeamStrength)
+  return Math.max(...strengths) - Math.min(...strengths)
+}
+
+export interface BalancePlayer {
+  id: string
+  nivel?: number
+  posicao?: Posicao
+}
+
+export interface BalanceOptions {
+  /** Vagas por time (índice = time). A soma deve cobrir fixos + sorteados. */
+  capacities: number[]
+  /** Jogadores já presos a um time (ex.: goleiros fixos), por índice de time. */
+  fixed?: BalancePlayer[][]
+}
+
+/**
+ * Qualidade de uma divisão, comparada em ordem: primeiro a diferença de força
+ * entre o time mais forte e o mais fraco, depois o quanto as forças fogem da
+ * média, e por último o desequilíbrio de posições entre os times.
+ */
+type BalanceScore = [spread: number, variance: number, positionPenalty: number]
+
+function compareScore(x: BalanceScore, y: BalanceScore): number {
+  return x[0] - y[0] || x[1] - y[1] || x[2] - y[2]
+}
+
+const POSITION_INDEX = new Map<string, number>(POSICOES.map((posicao, index) => [posicao, index]))
+const POSITION_SLOTS = POSICOES.length + 1 // última casa = sem posição
+
+function positionSlot(player: BalancePlayer): number {
+  return player.posicao ? (POSITION_INDEX.get(player.posicao) ?? POSITION_SLOTS - 1) : POSITION_SLOTS - 1
+}
+
+/**
+ * Distribui `pool` entre os times buscando a divisão mais equilibrada possível
+ * na soma das estrelas, respeitando as vagas de cada time e os jogadores fixos.
+ *
+ * Como funciona: gera muitas distribuições candidatas aleatórias (ordem de
+ * entrada embaralhada com viés para os mais fortes primeiro, escolha do time
+ * com ruído) e melhora as melhores com trocas locais entre times sempre que a
+ * troca reduz a diferença de força. Entre divisões igualmente boas, a escolha
+ * final é sorteada — sortear de novo gera outra divisão equilibrada, não a
+ * mesma. Retorna, para cada jogador de `pool` (na mesma ordem), o índice do
+ * time dele.
+ */
+export function balanceTeamsByStars(pool: BalancePlayer[], options: BalanceOptions): number[] {
+  const teamCount = options.capacities.length
+  if (teamCount === 0) return pool.map(() => 0)
+  if (teamCount === 1 || pool.length === 0) return pool.map(() => 0)
+
+  const fixed = options.fixed ?? []
+  const fixedStrength = Array.from({ length: teamCount }, (_, team) =>
+    (fixed[team] ?? []).reduce((sum, player) => sum + playerNivel(player), 0),
+  )
+  const fixedSize = Array.from({ length: teamCount }, (_, team) => (fixed[team] ?? []).length)
+  const fixedPositions = Array.from({ length: teamCount }, (_, team) => {
+    const counts = new Array<number>(POSITION_SLOTS).fill(0)
+    for (const player of fixed[team] ?? []) counts[positionSlot(player)] += 1
+    return counts
+  })
+  const totalStrength =
+    fixedStrength.reduce((sum, value) => sum + value, 0) +
+    pool.reduce((sum, player) => sum + playerNivel(player), 0)
+  const meanStrength = totalStrength / teamCount
+
+  function scoreOf(assignment: number[]): BalanceScore {
+    const strengths = [...fixedStrength]
+    const positions = fixedPositions.map((counts) => [...counts])
+    assignment.forEach((team, index) => {
+      strengths[team] += playerNivel(pool[index])
+      positions[team][positionSlot(pool[index])] += 1
+    })
+    const spread = Math.max(...strengths) - Math.min(...strengths)
+    const variance = strengths.reduce((sum, value) => sum + (value - meanStrength) ** 2, 0)
+    // Penalidade de posição: soma dos desvios quadráticos da contagem de cada
+    // posição em relação à média por time (times com a mesma cara tática).
+    let positionPenalty = 0
+    for (let slot = 0; slot < POSITION_SLOTS; slot += 1) {
+      const total = positions.reduce((sum, counts) => sum + counts[slot], 0)
+      if (total === 0) continue
+      const mean = total / teamCount
+      for (let team = 0; team < teamCount; team += 1) {
+        positionPenalty += (positions[team][slot] - mean) ** 2
+      }
+    }
+    return [spread, variance, positionPenalty]
+  }
+
+  // Uma candidata: entra um por um, mais fortes primeiro (com ruído), sempre
+  // para um dos times mais fracos com vaga (com ruído na escolha).
+  function greedyCandidate(jitter: number, noise: number): number[] {
+    const assignment = new Array<number>(pool.length).fill(0)
+    const strengths = [...fixedStrength]
+    const sizes = [...fixedSize]
+    const positions = fixedPositions.map((counts) => [...counts])
+    const order = pool
+      .map((player, index) => ({ index, key: playerNivel(player) + Math.random() * jitter }))
+      .sort((x, y) => y.key - x.key)
+    for (const { index } of order) {
+      const player = pool[index]
+      const slot = positionSlot(player)
+      let bestTeam = -1
+      let bestCost = Infinity
+      for (const team of shuffle(teamsIndexes(teamCount))) {
+        if (sizes[team] >= options.capacities[team]) continue
+        const cost =
+          strengths[team] +
+          playerNivel(player) +
+          positions[team][slot] * 0.35 +
+          Math.random() * noise
+        if (cost < bestCost) {
+          bestCost = cost
+          bestTeam = team
+        }
+      }
+      if (bestTeam === -1) bestTeam = 0 // sem vaga em lugar nenhum (não deve acontecer)
+      assignment[index] = bestTeam
+      strengths[bestTeam] += playerNivel(player)
+      sizes[bestTeam] += 1
+      positions[bestTeam][slot] += 1
+    }
+    return assignment
+  }
+
+  // Trocas locais: enquanto trocar dois jogadores de times diferentes melhorar
+  // a divisão, aplica a melhor troca (sorteando entre as igualmente boas).
+  function improveBySwaps(start: number[]): number[] {
+    const assignment = [...start]
+    let current = scoreOf(assignment)
+    for (let round = 0; round < 60; round += 1) {
+      let bestScore: BalanceScore | null = null
+      const bestSwaps: [number, number][] = []
+      for (let i = 0; i < pool.length; i += 1) {
+        for (let j = i + 1; j < pool.length; j += 1) {
+          if (assignment[i] === assignment[j]) continue
+          // Trocar jogadores de mesmo nível e mesma posição não muda nada.
+          if (
+            playerNivel(pool[i]) === playerNivel(pool[j]) &&
+            positionSlot(pool[i]) === positionSlot(pool[j])
+          ) {
+            continue
+          }
+          ;[assignment[i], assignment[j]] = [assignment[j], assignment[i]]
+          const score = scoreOf(assignment)
+          ;[assignment[i], assignment[j]] = [assignment[j], assignment[i]]
+          if (compareScore(score, current) >= 0) continue
+          if (!bestScore || compareScore(score, bestScore) < 0) {
+            bestScore = score
+            bestSwaps.length = 0
+            bestSwaps.push([i, j])
+          } else if (compareScore(score, bestScore) === 0) {
+            bestSwaps.push([i, j])
+          }
+        }
+      }
+      if (!bestScore || bestSwaps.length === 0) break
+      const [i, j] = bestSwaps[Math.floor(Math.random() * bestSwaps.length)]
+      ;[assignment[i], assignment[j]] = [assignment[j], assignment[i]]
+      current = bestScore
+    }
+    return assignment
+  }
+
+  const jitters = [0, 0.6, 1.2, 2, 3]
+  const noises = [0, 0.4, 1, 2]
+  const candidateCount = pool.length <= 12 ? 160 : pool.length <= 24 ? 240 : 320
+  const candidates: { assignment: number[]; score: BalanceScore }[] = []
+  for (let attempt = 0; attempt < candidateCount; attempt += 1) {
+    const assignment = greedyCandidate(
+      jitters[attempt % jitters.length],
+      noises[attempt % noises.length],
+    )
+    candidates.push({ assignment, score: scoreOf(assignment) })
+  }
+  candidates.sort((x, y) => compareScore(x.score, y.score))
+
+  // Melhora só as melhores candidatas (com assinaturas distintas) e sorteia
+  // entre as que terminarem igualmente boas.
+  const seen = new Set<string>()
+  const finalists: { assignment: number[]; score: BalanceScore }[] = []
+  for (const candidate of candidates) {
+    if (finalists.length >= 14) break
+    const signature = candidate.assignment.join(',')
+    if (seen.has(signature)) continue
+    seen.add(signature)
+    const improved = improveBySwaps(candidate.assignment)
+    finalists.push({ assignment: improved, score: scoreOf(improved) })
+  }
+  finalists.sort((x, y) => compareScore(x.score, y.score))
+  const best = finalists[0]
+  const equallyGood = finalists.filter((finalist) => compareScore(finalist.score, best.score) === 0)
+  return equallyGood[Math.floor(Math.random() * equallyGood.length)].assignment
+}
+
+function teamsIndexes(teamCount: number): number[] {
+  return Array.from({ length: teamCount }, (_, index) => index)
 }
 
 const KNOWN_POSITIONS = new Set<string>(POSICOES)
@@ -259,17 +496,18 @@ function shuffle<T>(items: T[]): T[] {
 const DRAW_POSITIONS: Posicao[] = POSICOES.filter((posicao) => posicao !== 'Goleiro')
 
 /**
- * Monta os times com os goleiros fixos: o primeiro goleiro convocado fica no Time 1, o segundo no
- * Time 2 e assim por diante, sem sorteio. Os demais convocados são distribuídos por posição —
- * defensores, meias, atacantes e, por fim, quem está sem posição ou é goleiro excedente — do maior
- * nível para o menor (empates no nível são sorteados), sempre para o time com menor força somada
- * que ainda tem vaga. Assim os times ficam equilibrados por nível sem perder a aleatoriedade.
- * `order` registra só a sequência sorteada, para a revelação.
+ * Monta os times de linha buscando a divisão mais equilibrada possível na
+ * soma das estrelas (balanceTeamsByStars). Goleiros NÃO são de ninguém: ficam
+ * fora dos times como coringas, revezando para quem está em quadra. Se a
+ * formação escolhida (equipes x pessoas) não couber todo mundo, quem sobra
+ * vira reserva — o sorteio testa combinações de reservas e fica com a divisão
+ * mais equilibrada. `order` registra a revelação por posição.
  */
 export function drawDraftTeams(
   selected: DraftCandidate[],
   teamCount: number,
   previous?: DraftTeam[],
+  perTeam?: number,
 ): DraftDraw {
   const teams: DraftTeam[] = Array.from({ length: teamCount }, (_, index) => ({
     key: previous?.[index]?.key ?? uid(),
@@ -277,32 +515,62 @@ export function drawDraftTeams(
     roster: [],
   }))
 
-  const baseSize = Math.floor(selected.length / teamCount)
-  const extraTeams = new Set(shuffle(teams.map((_, index) => index)).slice(0, selected.length % teamCount))
-  const capacity = teams.map((_, index) => baseSize + (extraTeams.has(index) ? 1 : 0))
+  const goalkeepers: DraftPlayer[] = selected
+    .filter((player) => player.posicao === 'Goleiro')
+    .map((player) => ({ id: player.id, name: player.name, posicao: player.posicao, nivel: playerNivel(player) }))
+  const line = selected.filter((player) => player.posicao !== 'Goleiro')
 
-  const goalkeepers = selected.filter((player) => player.posicao === 'Goleiro')
-  const fixedGoalkeepers = goalkeepers.slice(0, teamCount)
-  const fixedIds = new Set(fixedGoalkeepers.map((player) => player.id))
-  fixedGoalkeepers.forEach((player, teamIndex) => {
-    teams[teamIndex].roster.push({
+  const capacityPerTeam =
+    perTeam && perTeam > 0 ? perTeam : Math.ceil(line.length / Math.max(1, teamCount))
+  const slots = Math.min(line.length, capacityPerTeam * teamCount)
+  const reserveCount = line.length - slots
+  // Times podem diferir de 1 quando a formação não fecha exata sem reservas.
+  const baseSize = Math.floor(slots / teamCount)
+  const extraTeams = new Set(shuffle(teams.map((_, index) => index)).slice(0, slots % teamCount))
+  const capacity = teams.map((_, index) =>
+    Math.min(capacityPerTeam, baseSize + (extraTeams.has(index) ? 1 : 0)),
+  )
+
+  function drawWith(pool: DraftCandidate[]) {
+    const assignment = balanceTeamsByStars(pool, { capacities: capacity })
+    const strengths = teams.map((_, team) =>
+      pool.reduce((sum, player, index) => sum + (assignment[index] === team ? playerNivel(player) : 0), 0),
+    )
+    return { assignment, spread: Math.max(...strengths) - Math.min(...strengths) }
+  }
+
+  let pool = line
+  let reserves: DraftPlayer[] = []
+  if (reserveCount > 0) {
+    let best: { pool: DraftCandidate[]; reserves: DraftCandidate[]; spread: number } | null = null
+    for (let attempt = 0; attempt < 40; attempt += 1) {
+      const shuffled = shuffle(line)
+      const candidateReserves = shuffled.slice(0, reserveCount)
+      const candidatePool = shuffled.slice(reserveCount)
+      const { spread } = drawWith(candidatePool)
+      if (!best || spread < best.spread) {
+        best = { pool: candidatePool, reserves: candidateReserves, spread }
+        if (spread === 0) break
+      }
+    }
+    pool = best!.pool
+    reserves = best!.reserves.map((player) => ({
       id: player.id,
       name: player.name,
       posicao: player.posicao,
       nivel: playerNivel(player),
-    })
-  })
+    }))
+  }
 
-  const pool = selected.filter((player) => !fixedIds.has(player.id))
-  // Maior nível primeiro; dentro do mesmo nível a ordem é sorteada.
-  const byNivel = (players: DraftCandidate[]) =>
-    shuffle(players).sort((x, y) => playerNivel(y) - playerNivel(x))
+  const { assignment } = drawWith(pool)
+  const teamByPlayerId = new Map(pool.map((player, index) => [player.id, assignment[index]]))
+
   const groups: { posicao?: Posicao; players: DraftCandidate[] }[] = DRAW_POSITIONS.map((posicao) => ({
     posicao,
-    players: byNivel(pool.filter((player) => player.posicao === posicao)),
+    players: shuffle(pool.filter((player) => player.posicao === posicao)),
   }))
   groups.push({
-    players: byNivel(
+    players: shuffle(
       pool.filter((player) => !player.posicao || !DRAW_POSITIONS.includes(player.posicao)),
     ),
   })
@@ -310,18 +578,7 @@ export function drawDraftTeams(
   const order: DraftDrawPick[] = []
   for (const group of groups) {
     for (const player of group.players) {
-      // Time com vaga e menor força somada; empate na força vai para o time com menos
-      // jogadores e, persistindo o empate, o sorteio decide.
-      const candidates = shuffle(teams.map((_, index) => index)).filter(
-        (index) => teams[index].roster.length < capacity[index],
-      )
-      if (candidates.length === 0) break
-      candidates.sort(
-        (x, y) =>
-          draftTeamStrength(teams[x].roster) - draftTeamStrength(teams[y].roster) ||
-          teams[x].roster.length - teams[y].roster.length,
-      )
-      const teamIndex = candidates[0]
+      const teamIndex = teamByPlayerId.get(player.id) ?? 0
       const memberPosicao =
         group.posicao ?? (player.posicao && KNOWN_POSITIONS.has(player.posicao) ? player.posicao : undefined)
       teams[teamIndex].roster.push({
@@ -334,5 +591,5 @@ export function drawDraftTeams(
     }
   }
 
-  return { teams, order }
+  return { teams, order, goalkeepers, reserves }
 }

@@ -7,7 +7,7 @@ import { computeDayHighlights, teamLabel } from '@/lib/stats'
 import type { Match } from '@/lib/types'
 
 export function RecentMatchRow({ match }: { match: Match }) {
-  const highlights = computeDayHighlights(match.events, match.teams)
+  const highlights = computeDayHighlights(match.events, match.teams, match.penalties)
   const [teamA, teamB] = match.teams
 
   return (

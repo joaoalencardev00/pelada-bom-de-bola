@@ -21,11 +21,12 @@ import {
   teamLabel,
 } from '@/lib/stats'
 import { useStats } from '@/lib/store'
+import { compareByPosition } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 export function MatchDetailView({ matchId }: { matchId: string }) {
   const router = useRouter()
-  const { hydrated, matches, peladas, deleteMatch } = useStats()
+  const { hydrated, matches, peladas, players, deleteMatch } = useStats()
   const [confirmDelete, setConfirmDelete] = useState(false)
 
   const match = useMemo(() => matches.find((item) => item.id === matchId), [matches, matchId])
@@ -56,7 +57,7 @@ export function MatchDetailView({ matchId }: { matchId: string }) {
     )
   }
 
-  const highlights = computeDayHighlights(match.events, match.teams)
+  const highlights = computeDayHighlights(match.events, match.teams, match.penalties)
   const score = eventScore(match.events)
   const goalsMap = goalTally(match.events)
   const assistsMap = assistTally(match.events)
@@ -150,6 +151,13 @@ export function MatchDetailView({ matchId }: { matchId: string }) {
           </div>
         </section>
 
+        {highlights.penalties ? (
+          <p className="mt-3 text-center text-[13px] font-bold text-navy">
+            Pênaltis: {highlights.penalties.a} x {highlights.penalties.b}
+            <span className="font-semibold text-subtle"> · não contam como gol na artilharia</span>
+          </p>
+        ) : null}
+
         <SectionLabel className="mb-3 mt-8">Destaques do dia</SectionLabel>
         <div className="grid grid-cols-2 gap-2.5">
           <div className="rounded-[22px] bg-card p-4 shadow-card">
@@ -202,7 +210,16 @@ export function MatchDetailView({ matchId }: { matchId: string }) {
                   </span>
                 </div>
                 <ul className="divide-y divide-border">
-                  {team.roster.map((member) => {
+                  {[...team.roster]
+                    .sort((a, b) =>
+                      compareByPosition(
+                        { posicao: players.find((player) => player.id === a.id)?.posicao },
+                        { posicao: players.find((player) => player.id === b.id)?.posicao },
+                        a.name,
+                        b.name,
+                      ),
+                    )
+                    .map((member) => {
                     const memberGoals = goalsMap.get(member.id)?.value ?? 0
                     const memberAssists = assistsMap.get(member.id)?.value ?? 0
                     return (

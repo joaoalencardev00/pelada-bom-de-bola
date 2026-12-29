@@ -136,7 +136,7 @@ export function HistoryView() {
             ) : (
               <ul className="mt-4 space-y-3">
                 {ended.map((match) => {
-                  const highlights = computeDayHighlights(match.events, match.teams)
+                  const highlights = computeDayHighlights(match.events, match.teams, match.penalties)
                   const [teamA, teamB] = match.teams
                   return (
                     <li key={match.id}>

@@ -13,7 +13,7 @@ import { StickyFooter } from '@/components/ui/sticky-footer'
 import { displayName, initials, plural } from '@/lib/format'
 import { aggregatePlayers } from '@/lib/stats'
 import { useStats } from '@/lib/store'
-import { playerNivel, type Player } from '@/lib/types'
+import { compareByPosition, playerNivel, type Player } from '@/lib/types'
 import { PlayerFormSheet } from './player-form-sheet'
 
 function normalize(text: string): string {
@@ -35,7 +35,10 @@ export function RosterView() {
 
   const totals = useMemo(() => aggregatePlayers(players, matches), [players, matches])
   const sorted = useMemo(
-    () => [...players].sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR', { sensitivity: 'base' })),
+    () =>
+      [...players].sort((a, b) =>
+        compareByPosition(a, b, a.apelido?.trim() || a.nome, b.apelido?.trim() || b.nome),
+      ),
     [players],
   )
   const showSearch = players.length >= 4

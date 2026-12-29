@@ -1,5 +1,5 @@
 import type { AdminRecord, AdminSession } from './admin'
-import type { AttendanceMarks, Match, OngoingMatch, Pelada, Player } from './types'
+import type { AttendanceMarks, Match, OngoingMatch, PaymentMarks, Pelada, Player } from './types'
 
 const PREFIX = 'pelada-bom-de-bola.v1'
 const LEGACY_PREFIX = 'marcolada-stats.v1'
@@ -10,6 +10,7 @@ export const STORAGE_KEYS = {
   ongoing: `${PREFIX}.ongoing`,
   peladas: `${PREFIX}.peladas`,
   attendance: `${PREFIX}.attendance`,
+  payments: `${PREFIX}.payments`,
   admin: `${PREFIX}.admin`,
   adminSession: `${PREFIX}.adminSession`,
   starAdjustments: `${PREFIX}.starAdjustments`,
@@ -104,6 +105,8 @@ export interface StoredSnapshot {
   peladas: Pelada[]
   /** Presença da próxima pelada: confirmado/ausente por jogador (ausente do mapa = pendente). */
   attendance: AttendanceMarks
+  /** Conferência de pagamento: só quem pagou entra no mapa. */
+  payments: PaymentMarks
   /** Registro do admin local (salt + hash da senha), se já foi criado. */
   admin: AdminRecord | null
   /** Sessão de admin aberta neste aparelho, se houver e não tiver expirado. */
@@ -121,6 +124,7 @@ export function loadSnapshot(): StoredSnapshot {
     ongoing: ongoing ? { ...ongoing, pelada: ongoing.pelada ?? null } : null,
     peladas: read<Pelada[]>(STORAGE_KEYS.peladas) ?? [],
     attendance: readAttendance(),
+    payments: readPayments(),
     admin: read<AdminRecord>(STORAGE_KEYS.admin),
     adminSession: read<AdminSession>(STORAGE_KEYS.adminSession),
     starAdjustments: read<Record<string, number>>(STORAGE_KEYS.starAdjustments) ?? {},
@@ -146,4 +150,15 @@ function readAttendance(): AttendanceMarks {
     return marks
   }
   return {}
+}
+
+/** Lê a conferência de pagamento salva (mapa id -> true; resto é ignorado). */
+function readPayments(): PaymentMarks {
+  const raw = read<unknown>(STORAGE_KEYS.payments)
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const marks: PaymentMarks = {}
+  for (const [id, paid] of Object.entries(raw as Record<string, unknown>)) {
+    if (paid === true) marks[id] = true
+  }
+  return marks
 }

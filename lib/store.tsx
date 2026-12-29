@@ -11,6 +11,7 @@ import {
   type ReactNode,
 } from 'react'
 import {
+  balanceTeamsByStars,
   defaultTeamName,
   getPeladaStatus,
   MAX_PELADA_TEAMS,
@@ -29,20 +30,28 @@ import { loadSnapshot, removeKey, STORAGE_KEYS, writeJSON } from './storage'
 import { getSupabase, isSupabaseConfigured } from './supabase'
 import {
   EMPTY_KNOWN_IDS,
+  clearLiveMatch,
+  fetchLiveMatch,
   fetchRemote,
+  fetchServerNowMs,
+  isMissingLiveMatchTable,
+  pushLiveMatch,
   pushRemote,
   snapshotHasData,
   snapshotKnownIds,
   type KnownIds,
   type SyncSnapshot,
 } from './sync'
-import { playerNivel } from './types'
+import { TIMER_TARGET_MS, playerNivel } from './types'
 import type {
   AttendanceMarks,
   AttendanceStatus,
+  PaymentMarks,
   Match,
+  MatchDecidedBy,
   MatchEvent,
   MatchTeam,
+  PenaltyKick,
   OngoingMatch,
   Pelada,
   PeladaGame,
@@ -83,7 +92,7 @@ function createOngoing(): OngoingMatch {
     teams: createTeams(),
     events: [],
     startedAt: null,
-    timer: { elapsedMs: 0, runningSince: null },
+    timer: { elapsedMs: 0, runningSince: null, targetMs: TIMER_TARGET_MS },
     pelada: null,
   }
 }
@@ -105,41 +114,46 @@ function distributeTeams(
     if (selected.has(player.id)) nameById.set(player.id, displayName(player))
   }
 
-  const ids = selectedIds.filter((id) => nameById.has(id))
-  const nivelById = new Map(players.map((player) => [player.id, playerNivel(player)]))
-  const nivelOf = (id: string) => nivelById.get(id) ?? playerNivel({})
-  const strength = (roster: TeamPlayer[]) => roster.reduce((sum, member) => sum + nivelOf(member.id), 0)
+  // Goleiros não são de ninguém: ficam fora dos times como coringas.
+  const ids = selectedIds.filter(
+    (id) => nameById.has(id) && players.find((player) => player.id === id)?.posicao !== 'Goleiro',
+  )
+  const playerById = new Map(players.map((player) => [player.id, player]))
+  const nivelOf = (id: string) => playerNivel(playerById.get(id) ?? {})
 
   const rosterA: TeamPlayer[] = []
   const rosterB: TeamPlayer[] = []
 
-  // Coloca o jogador no time com menor força somada que ainda tem vaga;
-  // empate na força vai para o time com menos jogadores e depois é sorteio.
+  // Sorteio busca a divisão mais equilibrada possível na soma das estrelas
+  // (balanceTeamsByStars), respeitando o tamanho dos times.
   const capacityA = Math.ceil(ids.length / 2)
   const capacityB = ids.length - capacityA
-  function placeBalanced(id: string) {
-    const member = { id, name: nameById.get(id)! }
-    const canA = rosterA.length < capacityA
-    const canB = rosterB.length < capacityB
-    if (canA && !canB) return rosterA.push(member)
-    if (canB && !canA) return rosterB.push(member)
-    const diff = strength(rosterA) - strength(rosterB) || rosterA.length - rosterB.length
-    if (diff < 0 || (diff === 0 && Math.random() < 0.5)) rosterA.push(member)
-    else rosterB.push(member)
-  }
-
-  // Maior nível primeiro; dentro do mesmo nível a ordem é sorteada.
-  function balancedOrder(list: string[]): string[] {
-    const copy = [...list]
-    for (let i = copy.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(Math.random() * (i + 1))
-      ;[copy[i], copy[j]] = [copy[j], copy[i]]
-    }
-    return copy.sort((x, y) => nivelOf(y) - nivelOf(x))
+  function placeBalanced(list: string[]) {
+    const pool = list.map((id) => ({
+      id,
+      nivel: nivelOf(id),
+      posicao: playerById.get(id)?.posicao,
+    }))
+    // Ajuste manual pode ter deixado um time acima da metade: a vaga dele
+    // cresce para caber quem já está lá, e o outro fica com o restante.
+    const totalSlots = rosterA.length + rosterB.length + list.length
+    const capA = Math.max(capacityA, rosterA.length)
+    const assignment = balanceTeamsByStars(pool, {
+      capacities: [capA, totalSlots - capA],
+      fixed: [
+        rosterA.map((member) => ({ id: member.id, nivel: nivelOf(member.id), posicao: playerById.get(member.id)?.posicao })),
+        rosterB.map((member) => ({ id: member.id, nivel: nivelOf(member.id), posicao: playerById.get(member.id)?.posicao })),
+      ],
+    })
+    list.forEach((id, index) => {
+      const member = { id, name: nameById.get(id)! }
+      if (assignment[index] === 0) rosterA.push(member)
+      else rosterB.push(member)
+    })
   }
 
   if (shuffle) {
-    for (const id of balancedOrder(ids)) placeBalanced(id)
+    placeBalanced(ids)
   } else {
     for (const team of teams) {
       const target = team.id === 'a' ? rosterA : rosterB
@@ -150,7 +164,7 @@ function distributeTeams(
     const unplaced = ids.filter(
       (id) => !rosterA.some((m) => m.id === id) && !rosterB.some((m) => m.id === id),
     )
-    for (const id of balancedOrder(unplaced)) placeBalanced(id)
+    placeBalanced(unplaced)
   }
 
   return [
@@ -162,6 +176,9 @@ function distributeTeams(
 export interface CreatePeladaInput {
   name: string
   teams: { name: string; roster: TeamPlayer[] }[]
+  /** Goleiros coringas, sem time. */
+  goalkeepers?: TeamPlayer[]
+  formation?: { teams: number; perTeam: number; reserves: number }
 }
 
 /**
@@ -198,12 +215,18 @@ interface StatsContextValue {
   confirmedIds: string[]
   /** Ids de quem o admin marcou como ausente (faltou). */
   absentIds: string[]
+  /** Conferência de pagamento: só quem pagou entra no mapa. */
+  payments: PaymentMarks
+  /** Ids de quem já pagou a próxima pelada. */
+  paidIds: string[]
+  /** Marca/desmarca pagamento. Só admin aprovado. */
+  togglePaid: (playerId: string) => void
   /** Confirma/desconfirma um nome (visitante pode; não mexe em quem está ausente). */
   toggleConfirmed: (playerId: string) => void
   /** Marca o estado de presença. Ausente é só do admin. */
   setAttendance: (playerId: string, status: AttendanceStatus) => void
   setAllConfirmed: (confirmed: boolean) => void
-  /** Limpa a lista inteira: confirmações e ausências. */
+  /** Limpa a lista inteira: confirmações, ausências e pagamentos. */
   clearAttendance: () => void
   addPlayer: (input: PlayerInput) => Player
   updatePlayer: (id: string, input: PlayerInput) => void
@@ -278,9 +301,19 @@ interface StatsContextValue {
   startLive: () => void
   addEvent: (input: Omit<MatchEvent, 'id' | 'createdAt'>) => void
   undoEvent: () => void
+  /** Registra uma cobrança de pênaltis (empate no tempo, modo pelada). Só admin. */
+  addPenaltyKick: (input: Omit<PenaltyKick, 'id' | 'createdAt'>) => void
+  /** Desfaz a última cobrança de pênaltis. Só admin. */
+  undoPenaltyKick: () => void
   pauseTimer: () => void
   resumeTimer: () => void
-  finishMatch: () => Match | null
+  /** Zera o cronômetro (pausado, pronto para retomar). Só admin. */
+  resetTimer: () => void
+  /** Desvio do relógio deste aparelho para o do servidor, em ms. */
+  clockOffsetMs: number
+  /** A tabela do jogo ao vivo existe no servidor (cronômetro sincronizado)? */
+  liveSyncAvailable: boolean
+  finishMatch: (decidedBy?: MatchDecidedBy) => Match | null
   discardOngoing: () => void
   deleteMatch: (id: string) => void
   createPelada: (input: CreatePeladaInput) => Pelada | null
@@ -296,8 +329,9 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   const [players, setPlayers] = useState<Player[]>([])
   const [matches, setMatches] = useState<Match[]>([])
   const [peladas, setPeladas] = useState<Pelada[]>([])
-  const [ongoing, setOngoing] = useState<OngoingMatch | null>(null)
+  const [ongoing, setOngoingState] = useState<OngoingMatch | null>(null)
   const [attendance, setAttendanceState] = useState<AttendanceMarks>({})
+  const [payments, setPaymentsState] = useState<PaymentMarks>({})
   const [admin, setAdmin] = useState<AdminRecord | null>(null)
   const [adminSession, setAdminSession] = useState<AdminSession | null>(null)
   const [starAdjustments, setStarAdjustments] = useState<Record<string, number>>({})
@@ -314,6 +348,8 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   const requestAdminRef = useRef<() => Promise<string | null>>(async () => null)
   const attendanceRef = useRef(attendance)
   attendanceRef.current = attendance
+  const paymentsRef = useRef(payments)
+  paymentsRef.current = payments
   const adminRef = useRef<AdminRecord | null>(null)
   const adminSessionRef = useRef<AdminSession | null>(null)
   const playersRef = useRef(players)
@@ -332,6 +368,36 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   const initialSyncDoneRef = useRef(false)
   const serverAdminRef = useRef(false)
   const pushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Cronômetro sincronizado: desvio para o relógio do servidor e controle
+  // do jogo ao vivo gravado na tabela live_match.
+  const [clockOffsetMs, setClockOffsetMs] = useState(0)
+  const clockOffsetRef = useRef(0)
+  const [liveSyncAvailable, setLiveSyncAvailable] = useState(false)
+  const liveSyncAvailableRef = useRef(false)
+  const ongoingRef = useRef<OngoingMatch | null>(null)
+  ongoingRef.current = ongoing
+  const applyingLiveRemoteRef = useRef(false)
+  const livePushTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastPushedLiveRef = useRef<string | null>(null)
+  const knownLiveIdRef = useRef<string | null>(null)
+
+  /** Agora no relógio do servidor (corrigido); sem servidor, o do aparelho. */
+  const nowMs = useCallback(() => Date.now() + clockOffsetRef.current, [])
+
+  const setOngoing = useCallback(
+    (action: OngoingMatch | null | ((prev: OngoingMatch | null) => OngoingMatch | null)) => {
+      setOngoingState((prev) => {
+        const next = typeof action === 'function' ? (action as (p: OngoingMatch | null) => OngoingMatch | null)(prev) : action
+        if (!next || next === prev || applyingLiveRemoteRef.current) return next
+        return {
+          ...next,
+          timer: { targetMs: TIMER_TARGET_MS, ...next.timer },
+          updatedAt: nowMs(),
+        }
+      })
+    },
+    [nowMs],
+  )
 
   const currentSnapshot = useCallback((): SyncSnapshot => {
     return {
@@ -339,6 +405,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       matches: matchesRef.current,
       peladas: peladasRef.current,
       attendance: attendanceRef.current,
+      payments: paymentsRef.current,
       linkedPlayerId: linkedPlayerRef.current,
       starAdjustments: starAdjustmentsRef.current,
     }
@@ -432,7 +499,12 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       const result = await pushRemote(supabase, snapshot, knownIdsRef.current, { attendanceOnly })
       knownIdsRef.current = result.knownIds
       const hasAbsent = Object.values(snapshot.attendance).includes('absent')
-      if ((attendanceOnly && snapshotHasData(snapshot)) || (hasAbsent && !result.attendanceStatusSaved)) {
+      const hasPaid = Object.keys(snapshot.payments).length > 0
+      if (
+        (attendanceOnly && snapshotHasData(snapshot)) ||
+        (hasAbsent && !result.attendanceStatusSaved) ||
+        (hasPaid && !result.attendancePaidSaved)
+      ) {
         // Sem a coluna de status no servidor, a ausência fica pendente de
         // migração: guardada neste aparelho, sobe quando o SQL for rodado.
         // Presença subiu, mas elenco/histórico locais ainda precisam do admin.
@@ -467,9 +539,14 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     const snapshot = loadSnapshot()
     setPlayers(snapshot.players)
     setMatches(snapshot.matches)
-    setOngoing(snapshot.ongoing)
+    setOngoingState(
+      snapshot.ongoing
+        ? { ...snapshot.ongoing, timer: { targetMs: TIMER_TARGET_MS, ...snapshot.ongoing.timer } }
+        : null,
+    )
     setPeladas(snapshot.peladas)
     setAttendanceState(snapshot.attendance)
+    setPaymentsState(snapshot.payments)
     setAdmin(snapshot.admin)
     adminRef.current = snapshot.admin
     const session = isSessionValid(snapshot.adminSession) ? snapshot.adminSession : null
@@ -510,6 +587,11 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   }, [hydrated, attendance])
 
   useEffect(() => {
+    if (!hydrated) return
+    writeJSON(STORAGE_KEYS.payments, payments)
+  }, [hydrated, payments])
+
+  useEffect(() => {
     adminRef.current = admin
   }, [admin])
 
@@ -547,7 +629,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!hydrated) return
     schedulePush()
-  }, [hydrated, players, matches, peladas, attendance, starAdjustments, schedulePush])
+  }, [hydrated, players, matches, peladas, attendance, payments, starAdjustments, schedulePush])
 
   // Sincronização inicial e sessão do admin no modo servidor.
   useEffect(() => {
@@ -629,6 +711,9 @@ export function StatsProvider({ children }: { children: ReactNode }) {
               }
             : remote.attendance
         setAttendanceState(mergedAttendance)
+        // Servidor ainda sem a coluna de pagamento: preserva os pagamentos
+        // locais, que ele não conhece, em vez de apagá-los ao abrir o app.
+        setPaymentsState(remote.attendanceHasPaid === false ? local.payments : remote.payments)
         setStarAdjustments(remote.starAdjustments)
         knownIdsRef.current = snapshotKnownIds(remote)
         syncDirtyRef.current = false
@@ -666,6 +751,114 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [hydrated, serverMode])
 
+  // Cronômetro sincronizado: calibra o relógio com o servidor e mantém o
+  // jogo ao vivo (live_match) em dia entre aparelhos. Quem grava é o admin;
+  // todo mundo lê. Sem a migração, segue local com os marcos no aparelho.
+  useEffect(() => {
+    if (!hydrated || !serverMode) return
+    const supabase = getSupabase()
+    if (!supabase) return
+    let cancelled = false
+    let pollCount = 0
+
+    async function calibrateClock() {
+      const serverNow = await fetchServerNowMs(supabase!).catch(() => null)
+      if (cancelled || serverNow == null) return
+      const offset = serverNow - Date.now()
+      clockOffsetRef.current = offset
+      setClockOffsetMs(offset)
+    }
+
+    async function pollLive() {
+      pollCount += 1
+      if (pollCount % 15 === 0) void calibrateClock()
+      try {
+        const remote = await fetchLiveMatch(supabase!)
+        if (cancelled) return
+        if (!liveSyncAvailableRef.current) {
+          liveSyncAvailableRef.current = true
+          setLiveSyncAvailable(true)
+        }
+        const local = ongoingRef.current
+        if (remote) {
+          knownLiveIdRef.current = remote.id
+          const remoteStamp = remote.updatedAt ?? 0
+          const localStamp = local?.updatedAt ?? 0
+          // Adota o jogo do servidor quando ele é mais novo que o daqui —
+          // é assim que outro aparelho vê o mesmo tempo, placar e pausa.
+          if (!local || remote.id !== local.id || remoteStamp > localStamp) {
+            applyingLiveRemoteRef.current = true
+            setOngoingState({ ...remote, timer: { targetMs: TIMER_TARGET_MS, ...remote.timer } })
+            lastPushedLiveRef.current = JSON.stringify(remote)
+            setTimeout(() => {
+              applyingLiveRemoteRef.current = false
+            }, 0)
+          }
+        } else if (knownLiveIdRef.current && local && local.id === knownLiveIdRef.current && local.phase === 'live') {
+          // O admin encerrou/descartou em outro aparelho: some daqui também.
+          knownLiveIdRef.current = null
+          applyingLiveRemoteRef.current = true
+          setOngoingState(null)
+          setTimeout(() => {
+            applyingLiveRemoteRef.current = false
+          }, 0)
+        }
+      } catch (error) {
+        if (error instanceof Error && isMissingLiveMatchTable(error.message)) {
+          liveSyncAvailableRef.current = false
+          setLiveSyncAvailable(false)
+        }
+        // Servidor inacessível: o cronômetro local continua dos marcos salvos.
+      }
+    }
+
+    void calibrateClock()
+    void pollLive()
+    const id = window.setInterval(() => void pollLive(), 4000)
+    return () => {
+      cancelled = true
+      window.clearInterval(id)
+    }
+  }, [hydrated, serverMode])
+
+  // Admin grava o jogo ao vivo a cada mudança (gol, pausa, retomada, zerar).
+  useEffect(() => {
+    if (!hydrated || !serverMode || applyingLiveRemoteRef.current) return
+    if (!serverAdminRef.current) return
+    const supabase = getSupabase()
+    if (!supabase) return
+    if (livePushTimerRef.current) clearTimeout(livePushTimerRef.current)
+    livePushTimerRef.current = setTimeout(() => {
+      void (async () => {
+        try {
+          if (ongoing && ongoing.phase === 'live') {
+            const serialized = JSON.stringify(ongoing)
+            if (serialized === lastPushedLiveRef.current) return
+            await pushLiveMatch(supabase, ongoing)
+            lastPushedLiveRef.current = serialized
+            knownLiveIdRef.current = ongoing.id
+            if (!liveSyncAvailableRef.current) {
+              liveSyncAvailableRef.current = true
+              setLiveSyncAvailable(true)
+            }
+          } else if (!ongoing && knownLiveIdRef.current) {
+            await clearLiveMatch(supabase)
+            knownLiveIdRef.current = null
+            lastPushedLiveRef.current = null
+          }
+        } catch (error) {
+          if (error instanceof Error && isMissingLiveMatchTable(error.message)) {
+            liveSyncAvailableRef.current = false
+            setLiveSyncAvailable(false)
+          }
+        }
+      })()
+    }, 300)
+    return () => {
+      if (livePushTimerRef.current) clearTimeout(livePushTimerRef.current)
+    }
+  }, [hydrated, serverMode, ongoing, serverAdminStatus])
+
   const addPlayer = useCallback((input: PlayerInput): Player => {
     const player: Player = {
       id: uid(),
@@ -698,6 +891,12 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   const deletePlayer = useCallback((id: string) => {
     setPlayers((prev) => prev.filter((player) => player.id !== id))
     setAttendanceState((prev) => {
+      if (!(id in prev)) return prev
+      const next = { ...prev }
+      delete next[id]
+      return next
+    })
+    setPaymentsState((prev) => {
       if (!(id in prev)) return prev
       const next = { ...prev }
       delete next[id]
@@ -1007,9 +1206,26 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
+  const togglePaid = useCallback(
+    (playerId: string) => {
+      // Conferência de pagamento é marcação do admin aprovado.
+      if (!isAdminNow()) return
+      setPaymentsState((prev) => {
+        if (prev[playerId]) {
+          const next = { ...prev }
+          delete next[playerId]
+          return next
+        }
+        return { ...prev, [playerId]: true }
+      })
+    },
+    [isAdminNow],
+  )
+
   const clearAttendance = useCallback(() => {
-    // Limpar para a próxima pelada apaga confirmações e ausências juntas.
+    // Limpar para a próxima pelada apaga confirmações, ausências e pagamentos.
     setAttendanceState({})
+    setPaymentsState({})
   }, [])
 
   const startSetup = useCallback(() => {
@@ -1043,6 +1259,8 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       name,
       createdAt: Date.now(),
       teams,
+      ...(input.goalkeepers?.length ? { goalkeepers: input.goalkeepers } : {}),
+      ...(input.formation ? { formation: input.formation } : {}),
       games: [],
       finishedAt: null,
     }
@@ -1060,7 +1278,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     const away = pelada.teams.find((team) => team.id === next.awayId)
     if (!home || !away || home.roster.length === 0 || away.roster.length === 0) return false
 
-    const now = Date.now()
+    const now = nowMs()
     setOngoing({
       id: uid(),
       createdAt: now,
@@ -1072,8 +1290,9 @@ export function StatsProvider({ children }: { children: ReactNode }) {
         { id: 'b', name: away.name, roster: away.roster.map((member) => ({ ...member })) },
       ],
       events: [],
+      ...(pelada.goalkeepers?.length ? { goalkeepers: pelada.goalkeepers.map((gk) => ({ ...gk })) } : {}),
       startedAt: now,
-      timer: { elapsedMs: 0, runningSince: now },
+      timer: { elapsedMs: 0, runningSince: now, targetMs: TIMER_TARGET_MS },
       pelada: {
         peladaId: pelada.id,
         peladaName: pelada.name,
@@ -1083,7 +1302,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       },
     })
     return true
-  }, [])
+  }, [nowMs])
 
   const finishPelada = useCallback((id: string) => {
     setPeladas((prev) =>
@@ -1114,23 +1333,29 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
+
+  const goalkeepersOf = useCallback((selectedIds: string[]): TeamPlayer[] =>
+    playersRef.current
+      .filter((player) => selectedIds.includes(player.id) && player.posicao === 'Goleiro')
+      .map((player) => ({ id: player.id, name: displayName(player) })), [])
+
   const buildTeams = useCallback(() => {
     setOngoing((prev) => {
       if (!prev || prev.phase !== 'setup') return prev
       const selectedIds = prev.selectedIds.filter((id) => attendanceRef.current[id] !== 'absent')
       const teams = distributeTeams(selectedIds, playersRef.current, prev.teams, false)
-      return { ...prev, selectedIds, teams, setupStep: 'teams' }
+      return { ...prev, selectedIds, teams, goalkeepers: goalkeepersOf(selectedIds), setupStep: 'teams' }
     })
-  }, [])
+  }, [goalkeepersOf])
 
   const randomizeTeams = useCallback(() => {
     setOngoing((prev) => {
       if (!prev || prev.phase !== 'setup') return prev
       const selectedIds = prev.selectedIds.filter((id) => attendanceRef.current[id] !== 'absent')
       const teams = distributeTeams(selectedIds, playersRef.current, prev.teams, true)
-      return { ...prev, selectedIds, teams }
+      return { ...prev, selectedIds, teams, goalkeepers: goalkeepersOf(selectedIds) }
     })
-  }, [])
+  }, [goalkeepersOf])
 
   const movePlayer = useCallback((playerId: string) => {
     setOngoing((prev) => {
@@ -1177,8 +1402,13 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     setOngoing((prev) => {
       if (!prev || prev.phase !== 'setup') return prev
       if (prev.teams[0].roster.length === 0 || prev.teams[1].roster.length === 0) return prev
-      const now = Date.now()
-      return { ...prev, phase: 'live', startedAt: now, timer: { elapsedMs: 0, runningSince: now } }
+      const now = nowMs()
+      return {
+        ...prev,
+        phase: 'live',
+        startedAt: now,
+        timer: { elapsedMs: 0, runningSince: now, targetMs: prev.timer.targetMs ?? TIMER_TARGET_MS },
+      }
     })
   }, [])
 
@@ -1187,7 +1417,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       if (!prev || prev.phase !== 'live') return prev
       return {
         ...prev,
-        events: [...prev.events, { ...input, id: uid(), createdAt: Date.now() }],
+        events: [...prev.events, { ...input, id: uid(), createdAt: nowMs() }],
       }
     })
   }, [])
@@ -1199,58 +1429,98 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     })
   }, [])
 
+  const addPenaltyKick = useCallback(
+    (input: Omit<PenaltyKick, 'id' | 'createdAt'>) => {
+      if (!isAdminNow()) return
+      setOngoing((prev) => {
+        if (!prev || prev.phase !== 'live' || !prev.pelada) return prev
+        return {
+          ...prev,
+          penalties: [...(prev.penalties ?? []), { ...input, id: uid(), createdAt: nowMs() }],
+        }
+      })
+    },
+    [isAdminNow, nowMs, setOngoing],
+  )
+
+  const undoPenaltyKick = useCallback(() => {
+    if (!isAdminNow()) return
+    setOngoing((prev) => {
+      if (!prev || prev.phase !== 'live' || !prev.penalties?.length) return prev
+      return { ...prev, penalties: prev.penalties.slice(0, -1) }
+    })
+  }, [isAdminNow, setOngoing])
+
   const pauseTimer = useCallback(() => {
+    if (!isAdminNow()) return
     setOngoing((prev) => {
       if (!prev || prev.timer.runningSince == null) return prev
-      const now = Date.now()
+      const now = nowMs()
       return {
         ...prev,
-        timer: { elapsedMs: currentElapsedMs(prev.timer, now), runningSince: null },
+        timer: { ...prev.timer, elapsedMs: currentElapsedMs(prev.timer, now), runningSince: null },
       }
     })
-  }, [])
+  }, [isAdminNow, nowMs, setOngoing])
 
   const resumeTimer = useCallback(() => {
+    if (!isAdminNow()) return
     setOngoing((prev) => {
       if (!prev || prev.timer.runningSince != null) return prev
-      return { ...prev, timer: { ...prev.timer, runningSince: Date.now() } }
+      return { ...prev, timer: { ...prev.timer, runningSince: nowMs() } }
     })
-  }, [])
+  }, [isAdminNow, nowMs, setOngoing])
 
-  const finishMatch = useCallback((): Match | null => {
-    if (!ongoing || ongoing.phase !== 'live') return null
-    const now = Date.now()
-    const peladaLink = ongoing.pelada ?? null
-    const match: Match = {
-      id: ongoing.id,
-      createdAt: ongoing.startedAt ?? ongoing.createdAt,
-      endedAt: now,
-      teams: ongoing.teams,
-      events: ongoing.events,
-      durationSeconds: Math.round(currentElapsedMs(ongoing.timer, now) / 1000),
-      ...(peladaLink
-        ? { pelada: { id: peladaLink.peladaId, name: peladaLink.peladaName, number: peladaLink.number } }
-        : {}),
-    }
-    setMatches((prev) => [match, ...prev])
-
-    if (peladaLink) {
-      const game: PeladaGame = {
-        id: uid(),
-        number: peladaLink.number,
-        homeId: peladaLink.homeId,
-        awayId: peladaLink.awayId,
-        matchId: match.id,
+  const resetTimer = useCallback(() => {
+    if (!isAdminNow()) return
+    setOngoing((prev) => {
+      if (!prev || prev.phase !== 'live') return prev
+      return {
+        ...prev,
+        timer: { elapsedMs: 0, runningSince: null, targetMs: prev.timer.targetMs ?? TIMER_TARGET_MS },
       }
-      // O resultado entra no fim da lista e a fila do "quem ganha fica" é recalculada a partir dela.
-      setPeladas((prev) =>
-        prev.map((pelada) => (pelada.id === peladaLink.peladaId ? { ...pelada, games: [...pelada.games, game] } : pelada)),
-      )
-    }
+    })
+  }, [isAdminNow, setOngoing])
 
-    setOngoing(null)
-    return match
-  }, [ongoing])
+  const finishMatch = useCallback(
+    (decidedBy?: MatchDecidedBy): Match | null => {
+      if (!ongoing || ongoing.phase !== 'live') return null
+      const now = nowMs()
+      const peladaLink = ongoing.pelada ?? null
+      const match: Match = {
+        id: ongoing.id,
+        createdAt: ongoing.startedAt ?? ongoing.createdAt,
+        endedAt: now,
+        teams: ongoing.teams,
+        events: ongoing.events,
+        durationSeconds: Math.round(currentElapsedMs(ongoing.timer, now) / 1000),
+        ...(ongoing.penalties?.length ? { penalties: ongoing.penalties } : {}),
+      ...(ongoing.goalkeepers?.length ? { goalkeepers: ongoing.goalkeepers } : {}),
+        ...(decidedBy ? { decidedBy } : {}),
+        ...(peladaLink
+          ? { pelada: { id: peladaLink.peladaId, name: peladaLink.peladaName, number: peladaLink.number } }
+          : {}),
+      }
+      setMatches((prev) => [match, ...prev])
+
+      if (peladaLink) {
+        const game: PeladaGame = {
+          id: uid(),
+          number: peladaLink.number,
+          homeId: peladaLink.homeId,
+          awayId: peladaLink.awayId,
+          matchId: match.id,
+        }
+        // O resultado entra no fim da lista e a fila do "quem ganha fica" é recalculada a partir dela.
+        setPeladas((prev) =>
+          prev.map((pelada) => (pelada.id === peladaLink.peladaId ? { ...pelada, games: [...pelada.games, game] } : pelada)),
+        )
+      }
+      setOngoing(null)
+      return match
+    },
+    [ongoing, nowMs],
+  )
 
   const discardOngoing = useCallback(() => {
     setOngoing(null)
@@ -1276,6 +1546,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     () => Object.entries(attendance).filter(([, status]) => status === 'absent').map(([id]) => id),
     [attendance],
   )
+  const paidIds = useMemo(() => Object.keys(payments), [payments])
 
   const value = useMemo<StatsContextValue>(
     () => ({
@@ -1287,6 +1558,9 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       attendance,
       confirmedIds,
       absentIds,
+      payments,
+      paidIds,
+      togglePaid,
       toggleConfirmed,
       setAttendance,
       setAllConfirmed,
@@ -1333,8 +1607,13 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       startLive,
       addEvent,
       undoEvent,
+      addPenaltyKick,
+      undoPenaltyKick,
       pauseTimer,
       resumeTimer,
+      resetTimer,
+      clockOffsetMs,
+      liveSyncAvailable,
       finishMatch,
       discardOngoing,
       deleteMatch,
@@ -1352,6 +1631,9 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       attendance,
       confirmedIds,
       absentIds,
+      payments,
+      paidIds,
+      togglePaid,
       toggleConfirmed,
       setAttendance,
       setAllConfirmed,
@@ -1397,8 +1679,13 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       startLive,
       addEvent,
       undoEvent,
+      addPenaltyKick,
+      undoPenaltyKick,
       pauseTimer,
       resumeTimer,
+      resetTimer,
+      clockOffsetMs,
+      liveSyncAvailable,
       finishMatch,
       discardOngoing,
       deleteMatch,

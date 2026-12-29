@@ -6,6 +6,7 @@ import { useMemo, useState } from 'react'
 import {
   CalendarCheck2,
   Check,
+  CircleDollarSign,
   Link2,
   Play,
   Trophy,
@@ -20,7 +21,7 @@ import { PageLoading } from '@/components/ui/page-loading'
 import { StickyFooter } from '@/components/ui/sticky-footer'
 import { displayName, initials, plural } from '@/lib/format'
 import { useStats } from '@/lib/store'
-import { playerNivel, type AttendanceStatus } from '@/lib/types'
+import { compareByPosition, playerNivel, type AttendanceStatus } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 const STATUS_ORDER: Record<AttendanceStatus, number> = { confirmed: 0, pending: 1, absent: 2 }
@@ -34,6 +35,8 @@ export function AttendanceView() {
     attendance,
     confirmedIds,
     absentIds,
+    payments,
+    togglePaid,
     toggleConfirmed,
     setAttendance,
     setAllConfirmed,
@@ -53,9 +56,7 @@ export function AttendanceView() {
     () =>
       [...players].sort((a, b) => {
         const byStatus = STATUS_ORDER[attendance[a.id] ?? 'pending'] - STATUS_ORDER[attendance[b.id] ?? 'pending']
-        return byStatus !== 0
-          ? byStatus
-          : displayName(a).localeCompare(displayName(b), 'pt-BR', { sensitivity: 'base' })
+        return byStatus !== 0 ? byStatus : compareByPosition(a, b, displayName(a), displayName(b))
       }),
     [players, attendance],
   )
@@ -65,8 +66,10 @@ export function AttendanceView() {
   )
   const absent = useMemo(() => roster.filter((player) => absentIds.includes(player.id)), [roster, absentIds])
   const pendingCount = players.length - confirmed.length - absent.length
+  const paidConfirmed = confirmed.filter((player) => payments[player.id])
+  const unpaidConfirmed = confirmed.filter((player) => !payments[player.id])
   const allConfirmed = players.length > 0 && confirmed.length + absent.length === players.length && absent.length === 0
-  const hasMarks = confirmed.length > 0 || absent.length > 0
+  const hasMarks = confirmed.length > 0 || absent.length > 0 || Object.keys(payments).length > 0
 
   if (!hydrated) return <PageLoading />
 
@@ -166,6 +169,10 @@ export function AttendanceView() {
               <span className="inline-flex items-center gap-1.5 rounded-full bg-card px-3 py-1.5 text-[12px] font-bold text-subtle ring-1 ring-border">
                 {pendingCount} sem resposta
               </span>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-100 px-3 py-1.5 text-[12px] font-bold text-emerald-800">
+                <CircleDollarSign className="size-3.5" aria-hidden="true" />
+                {paidConfirmed.length} de {confirmed.length} pagaram
+              </span>
             </div>
           ) : null}
 
@@ -179,6 +186,19 @@ export function AttendanceView() {
               Ausentes: {absent.map((player) => displayName(player)).join(', ')}
             </p>
           ) : null}
+          {unpaidConfirmed.length > 0 ? (
+            <p aria-live="polite" className="mt-1 text-[13px] font-semibold text-amber-700">
+              Confirmaram e ainda não pagaram: {unpaidConfirmed.map((player) => displayName(player)).join(', ')}
+            </p>
+          ) : confirmed.length > 0 ? (
+            <p aria-live="polite" className="mt-1 text-[13px] font-semibold text-emerald-700">
+              Todo mundo que confirmou já pagou.
+            </p>
+          ) : null}
+          <p className="mt-1.5 text-[12.5px] leading-snug text-subtle">
+            A bolinha ao lado do nome é a conferência de pagamento: verde é pagou, vazia é não pagou.
+            {isAdmin ? ' Toque nela para marcar ou desmarcar.' : ' Só o admin marca quem pagou.'}
+          </p>
         </section>
 
         {players.length === 0 ? (
@@ -224,7 +244,7 @@ export function AttendanceView() {
             </div>
             {hasMarks ? (
               <p className="mt-2 text-[12px] font-medium text-subtle">
-                “Limpar lista” apaga confirmações e ausências para a próxima pelada.
+                “Limpar lista” apaga confirmações, ausências e pagamentos para a próxima pelada.
               </p>
             ) : null}
 
@@ -309,6 +329,49 @@ export function AttendanceView() {
                         ) : (
                           <Check className="size-4" strokeWidth={3.5} />
                         )}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={!isAdmin}
+                      onClick={() => togglePaid(player.id)}
+                      aria-pressed={Boolean(payments[player.id])}
+                      aria-label={
+                        payments[player.id]
+                          ? `${name} pagou${isAdmin ? '. Toque para desmarcar o pagamento' : ''}`
+                          : `${name} não pagou${isAdmin ? '. Toque para marcar como pago' : ''}`
+                      }
+                      title={payments[player.id] ? 'Pagou' : 'Não pagou'}
+                      className={cn(
+                        'flex min-h-12 shrink-0 flex-col items-center justify-center gap-0.5 self-center rounded-xl px-2 py-1 transition',
+                        isAdmin ? 'active:scale-95' : 'cursor-default',
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'grid size-8 place-items-center rounded-full border-2 transition-colors',
+                          payments[player.id]
+                            ? 'border-emerald-500 bg-emerald-500 text-white'
+                            : active
+                              ? 'border-white/60 bg-transparent text-transparent'
+                              : 'border-border bg-card text-transparent',
+                        )}
+                        aria-hidden="true"
+                      >
+                        <Check className="size-4" strokeWidth={3.5} />
+                      </span>
+                      <span
+                        className={cn(
+                          'text-[10px] font-bold uppercase tracking-[0.08em]',
+                          payments[player.id]
+                            ? 'text-emerald-600'
+                            : active
+                              ? 'text-white/75'
+                              : 'text-subtle',
+                        )}
+                      >
+                        {payments[player.id] ? 'Pagou' : 'Não pagou'}
                       </span>
                     </button>
 

@@ -3,7 +3,7 @@
 import Link from 'next/link'
 import { ChevronRight, Play } from 'lucide-react'
 import type { PeladaFixture } from '@/lib/pelada'
-import { eventScore } from '@/lib/stats'
+import { eventScore, matchWinnerId, penaltyScore } from '@/lib/stats'
 import type { Match, Pelada } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
@@ -30,8 +30,10 @@ export function PeladaGames({ pelada, matches, nextGame, liveGameNumber, onPlay,
         const score = eventScore(match.events)
         const homeName = nameById.get(game.homeId) ?? 'Time'
         const awayName = nameById.get(game.awayId) ?? 'Time'
-        const homeWon = score.a > score.b
-        const awayWon = score.b > score.a
+        const winnerSide = matchWinnerId(match)
+        const homeWon = winnerSide === 'a'
+        const awayWon = winnerSide === 'b'
+        const pens = match.penalties?.length ? penaltyScore(match.penalties) : null
 
         return (
           <li key={game.id}>
@@ -47,10 +49,15 @@ export function PeladaGames({ pelada, matches, nextGame, liveGameNumber, onPlay,
                 <span className={cn('truncate text-[14px]', homeWon ? 'font-extrabold text-navy' : 'font-bold text-subtle')}>
                   {homeName}
                 </span>
-                <span className="whitespace-nowrap text-[17px] font-extrabold leading-none tabular-nums text-navy">
+                <span className="whitespace-nowrap text-center text-[17px] font-extrabold leading-none tabular-nums text-navy">
                   {score.a}
                   <span className="mx-1.5 text-[11px] font-bold text-subtle">x</span>
                   {score.b}
+                  {pens ? (
+                    <span className="mt-1 block text-[10.5px] font-bold text-subtle">
+                      pênaltis {pens.a} x {pens.b}
+                    </span>
+                  ) : null}
                 </span>
                 <span
                   className={cn(

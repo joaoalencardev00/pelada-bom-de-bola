@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { AttendanceMarks, Match, Pelada, Player } from './types'
+import type { AttendanceMarks, Match, OngoingMatch, PaymentMarks, Pelada, Player } from './types'
 
 /**
  * Sincronização com o Supabase — estratégia simples, de propósito:
@@ -26,12 +26,20 @@ import type { AttendanceMarks, Match, Pelada, Player } from './types'
  *   rodada no Supabase, a sincronização cai para a coluna antiga `confirmed`
  *   sem quebrar: confirmações sobem normalmente e as ausências ficam
  *   guardadas neste aparelho até a migração ser aplicada.
+ * - A conferência de pagamento (attendance.paid, migração posterior em
+ *   supabase/migracao-pagamento.sql) é marcação só do admin aprovado: o
+ *   envio do visitante nem inclui a coluna, e um gatilho no banco preserva
+ *   o valor quando quem escreve não é admin. Sem a coluna, o pagamento
+ *   fica guardado neste aparelho e sobe depois da migração.
  * - Se o servidor estiver inacessível, o app continua funcionando local e
  *   tenta enviar de novo na próxima alteração ou abertura.
  *
- * O jogo em andamento (ongoing) continua só neste aparelho: ele é controlado
- * por quem está na beira do campo, e sincronizar o ao vivo traria conflito
- * sem benefício claro. Ao encerrar, a partida entra no histórico e sincroniza.
+ * O jogo em andamento (ongoing) sincroniza numa linha única da tabela
+ * live_match (migração em supabase/migracao-cronometro.sql): o admin grava
+ * os marcos do cronômetro (iniciado em, pausado, acumulado, alvo de 10 min)
+ * e qualquer aparelho lê e mostra o mesmo tempo restante, calculado do
+ * relógio do servidor. Sem a migração, o jogo ao vivo continua só neste
+ * aparelho, com os marcos salvos localmente.
  */
 
 export interface SyncSnapshot {
@@ -40,6 +48,8 @@ export interface SyncSnapshot {
   peladas: Pelada[]
   /** Presença: confirmado/ausente por jogador (ausente do mapa = pendente). */
   attendance: AttendanceMarks
+  /** Conferência de pagamento: só quem pagou entra no mapa. */
+  payments: PaymentMarks
   starAdjustments: Record<string, number>
   /**
    * false quando o servidor ainda não tem a coluna attendance.status
@@ -47,6 +57,8 @@ export interface SyncSnapshot {
    * não devem ser apagadas pelo que veio do servidor.
    */
   attendanceHasStatus?: boolean
+  /** false quando o servidor ainda não tem a coluna attendance.paid. */
+  attendanceHasPaid?: boolean
   /** Jogador vinculado à conta conectada: o envio dela só mexe nessa linha. */
   linkedPlayerId?: string | null
 }
@@ -97,10 +109,15 @@ interface AttendanceRow {
   player_id: string
   confirmed: boolean
   status: 'confirmed' | 'absent' | 'pending'
+  paid: boolean
 }
 
 function isMissingStatusColumn(message: string): boolean {
   return message.includes('status') && (message.includes('column') || message.includes('schema cache'))
+}
+
+function isMissingPaidColumn(message: string): boolean {
+  return message.includes('paid') && (message.includes('column') || message.includes('schema cache'))
 }
 
 /**
@@ -109,15 +126,42 @@ function isMissingStatusColumn(message: string): boolean {
  */
 async function fetchAttendanceRows(
   supabase: SupabaseClient,
-): Promise<{ rows: AttendanceRow[]; hasStatus: boolean }> {
+): Promise<{ rows: AttendanceRow[]; hasStatus: boolean; hasPaid: boolean }> {
+  const full = await supabase.from('attendance').select('player_id, confirmed, status, paid')
+  if (!full.error) {
+    const rows = (full.data ?? []) as {
+      player_id: string
+      confirmed: boolean
+      status: string | null
+      paid: boolean | null
+    }[]
+    return {
+      hasStatus: true,
+      hasPaid: true,
+      rows: rows.map((row) => ({
+        player_id: row.player_id,
+        confirmed: row.confirmed,
+        paid: row.paid === true,
+        status:
+          row.status === 'absent' ? 'absent' : row.status === 'confirmed' || row.confirmed ? 'confirmed' : 'pending',
+      })),
+    }
+  }
+  if (!isMissingStatusColumn(full.error.message) && !isMissingPaidColumn(full.error.message)) {
+    throw new Error(full.error.message)
+  }
+  // Alguma migração ainda não rodou: tenta sem a coluna de pagamento e,
+  // se nem a de status existir, cai para a coluna antiga `confirmed`.
   const withStatus = await supabase.from('attendance').select('player_id, confirmed, status')
   if (!withStatus.error) {
     const rows = (withStatus.data ?? []) as { player_id: string; confirmed: boolean; status: string | null }[]
     return {
       hasStatus: true,
+      hasPaid: false,
       rows: rows.map((row) => ({
         player_id: row.player_id,
         confirmed: row.confirmed,
+        paid: false,
         status:
           row.status === 'absent' ? 'absent' : row.status === 'confirmed' || row.confirmed ? 'confirmed' : 'pending',
       })),
@@ -128,7 +172,12 @@ async function fetchAttendanceRows(
   const rows = unwrap(legacy) as { player_id: string; confirmed: boolean }[]
   return {
     hasStatus: false,
-    rows: rows.map((row) => ({ ...row, status: row.confirmed ? ('confirmed' as const) : ('pending' as const) })),
+    hasPaid: false,
+    rows: rows.map((row) => ({
+      ...row,
+      paid: false,
+      status: row.confirmed ? ('confirmed' as const) : ('pending' as const),
+    })),
   }
 }
 
@@ -159,7 +208,13 @@ export async function fetchRemote(supabase: SupabaseClient): Promise<SyncSnapsho
         .filter((row) => knownPlayerIds.has(row.player_id) && row.status !== 'pending')
         .map((row) => [row.player_id, row.status as 'confirmed' | 'absent']),
     ),
+    payments: Object.fromEntries(
+      attendanceRows
+        .filter((row) => knownPlayerIds.has(row.player_id) && row.paid)
+        .map((row) => [row.player_id, true as const]),
+    ),
     attendanceHasStatus: attendance.hasStatus,
+    attendanceHasPaid: attendance.hasPaid,
     starAdjustments: Object.fromEntries(adjustmentRows.map((row) => [row.source_id, Number(row.applied_at)])),
   }
 }
@@ -200,7 +255,7 @@ export async function pushRemote(
   snapshot: SyncSnapshot,
   knownIds: KnownIds,
   options: { attendanceOnly?: boolean } = {},
-): Promise<{ knownIds: KnownIds; attendanceStatusSaved: boolean }> {
+): Promise<{ knownIds: KnownIds; attendanceStatusSaved: boolean; attendancePaidSaved: boolean }> {
   if (!options.attendanceOnly) {
     // Elenco primeiro: a presença referencia jogadores (chave estrangeira).
     await upsertRows(supabase, 'players', snapshot.players)
@@ -221,7 +276,11 @@ export async function pushRemote(
 
   // Presença: uma linha por jogador do elenco, com o estado completo
   // (confirmado, ausente ou pendente), para qualquer mudança propagar.
-  const attendanceStatusSaved = await pushAttendance(supabase, snapshot, Boolean(options.attendanceOnly))
+  const { statusSaved: attendanceStatusSaved, paidSaved: attendancePaidSaved } = await pushAttendance(
+    supabase,
+    snapshot,
+    Boolean(options.attendanceOnly),
+  )
 
   if (!options.attendanceOnly) {
     const current = snapshotKnownIds(snapshot)
@@ -230,31 +289,38 @@ export async function pushRemote(
     await deleteRemoved(supabase, 'star_adjustments', 'source_id', knownIds.starAdjustments, current.starAdjustments)
     // Jogador por último: apagar um jogador apaga a presença dele em cascata.
     await deleteRemoved(supabase, 'players', 'id', knownIds.players, current.players)
-    return { knownIds: current, attendanceStatusSaved }
+    return { knownIds: current, attendanceStatusSaved, attendancePaidSaved }
   }
 
-  return { knownIds, attendanceStatusSaved }
+  return { knownIds, attendanceStatusSaved, attendancePaidSaved }
 }
 
 /**
- * Envia a presença. Retorna false quando o servidor ainda não tem a coluna
- * `status` (migração não rodada): as confirmações sobem pela coluna antiga
- * e as ausências ficam só neste aparelho até a migração ser aplicada.
+ * Envia a presença. `statusSaved`/`paidSaved` vêm false quando o servidor
+ * ainda não tem a coluna correspondente (migração não rodada): o resto sobe
+ * normalmente e o que falta fica só neste aparelho até a migração ser aplicada.
  *
  * No envio do visitante (attendanceOnly), só sobem as linhas que mudaram em
  * relação ao servidor e nunca as de quem está ausente — ausência é marcação
- * do admin e o visitante não pode criar, alterar nem apagar uma.
+ * do admin e o visitante não pode criar, alterar nem apagar uma. A coluna de
+ * pagamento nem entra no envio do visitante: quem marca quem pagou é só o
+ * admin aprovado (e um gatilho no banco preserva o valor dos demais).
  */
 async function pushAttendance(
   supabase: SupabaseClient,
   snapshot: SyncSnapshot,
   attendanceOnly: boolean,
-): Promise<boolean> {
+): Promise<{ statusSaved: boolean; paidSaved: boolean }> {
   const rows = snapshot.players.map((player) => {
     const status = snapshot.attendance[player.id] ?? 'pending'
-    return { player_id: player.id, confirmed: status === 'confirmed', status }
+    return {
+      player_id: player.id,
+      confirmed: status === 'confirmed',
+      status,
+      paid: snapshot.payments[player.id] === true,
+    }
   })
-  if (rows.length === 0) return true
+  if (rows.length === 0) return { statusSaved: true, paidSaved: true }
 
   let toSend = rows
   if (attendanceOnly) {
@@ -268,16 +334,75 @@ async function pushAttendance(
         remoteById.get(row.player_id) !== 'absent' &&
         (remoteById.get(row.player_id) ?? 'pending') !== row.status,
     )
-    if (toSend.length === 0) return remote.hasStatus
+    if (toSend.length === 0) return { statusSaved: remote.hasStatus, paidSaved: remote.hasPaid }
+    // Visitante não toca em pagamento: a coluna fica fora do envio e o
+    // valor que está no servidor é preservado.
+    const visitorRows = toSend.map(({ player_id, confirmed, status }) => ({ player_id, confirmed, status }))
+    const { error } = await supabase.from('attendance').upsert(visitorRows, { onConflict: 'player_id' })
+    if (!error) return { statusSaved: true, paidSaved: remote.hasPaid }
+    if (!isMissingStatusColumn(error.message)) throw new Error(error.message)
+    const legacyRows = visitorRows.map(({ player_id, confirmed }) => ({ player_id, confirmed }))
+    const legacy = await supabase.from('attendance').upsert(legacyRows, { onConflict: 'player_id' })
+    if (legacy.error) throw new Error(legacy.error.message)
+    return { statusSaved: false, paidSaved: remote.hasPaid }
   }
 
   const { error } = await supabase.from('attendance').upsert(toSend, { onConflict: 'player_id' })
-  if (!error) return true
-  if (!isMissingStatusColumn(error.message)) throw new Error(error.message)
+  if (!error) return { statusSaved: true, paidSaved: true }
+  if (isMissingPaidColumn(error.message)) {
+    // Sem a coluna de pagamento: sobe presença normalmente, pagamento espera.
+    const withoutPaid = toSend.map(({ player_id, confirmed, status }) => ({ player_id, confirmed, status }))
+    const retry = await supabase.from('attendance').upsert(withoutPaid, { onConflict: 'player_id' })
+    if (!retry.error) return { statusSaved: true, paidSaved: false }
+    if (!isMissingStatusColumn(retry.error.message)) throw new Error(retry.error.message)
+  } else if (!isMissingStatusColumn(error.message)) {
+    throw new Error(error.message)
+  }
 
   // Servidor sem a coluna status: sobe só o confirmado/pendente de sempre.
   const legacyRows = toSend.map(({ player_id, confirmed }) => ({ player_id, confirmed }))
   const legacy = await supabase.from('attendance').upsert(legacyRows, { onConflict: 'player_id' })
   if (legacy.error) throw new Error(legacy.error.message)
-  return false
+  return { statusSaved: false, paidSaved: false }
+}
+
+
+/** true quando o erro indica que a tabela live_match ainda não existe. */
+export function isMissingLiveMatchTable(message: string): boolean {
+  return message.includes('live_match') && (message.includes('schema cache') || message.includes('does not exist') || message.includes('relation'))
+}
+
+/**
+ * Hora atual do servidor em ms epoch, para corrigir o relógio do aparelho.
+ * Retorna null se a função ainda não existir (migração não rodada).
+ */
+export async function fetchServerNowMs(supabase: SupabaseClient): Promise<number | null> {
+  const started = Date.now()
+  const { data, error } = await supabase.rpc('server_now_ms')
+  if (error || data == null) return null
+  const serverMs = Number(data)
+  if (!Number.isFinite(serverMs)) return null
+  // Compensa metade do tempo de ida e volta da chamada.
+  return serverMs + Math.round((Date.now() - started) / 2)
+}
+
+/** Lê o jogo ao vivo do servidor. null = nenhum jogo em andamento lá. */
+export async function fetchLiveMatch(supabase: SupabaseClient): Promise<OngoingMatch | null> {
+  const { data, error } = await supabase.from('live_match').select('data').eq('id', 'current').maybeSingle()
+  if (error) throw new Error(error.message)
+  const ongoing = (data?.data ?? null) as OngoingMatch | null
+  if (!ongoing || ongoing.phase !== 'live' || !ongoing.timer || !Array.isArray(ongoing.teams)) return null
+  return ongoing
+}
+
+/** Grava o jogo ao vivo (só admin aprovado, pelas políticas RLS). */
+export async function pushLiveMatch(supabase: SupabaseClient, ongoing: OngoingMatch): Promise<void> {
+  const { error } = await supabase.from('live_match').upsert({ id: 'current', data: ongoing }, { onConflict: 'id' })
+  if (error) throw new Error(error.message)
+}
+
+/** Apaga o jogo ao vivo do servidor (encerrado ou descartado). */
+export async function clearLiveMatch(supabase: SupabaseClient): Promise<void> {
+  const { error } = await supabase.from('live_match').delete().eq('id', 'current')
+  if (error) throw new Error(error.message)
 }

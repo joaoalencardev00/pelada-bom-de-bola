@@ -22,7 +22,7 @@ import { FIELD_CLASS } from '@/components/roster/player-form-sheet'
 import { displayName, plural } from '@/lib/format'
 import { aggregatePlayers, buildSeasonRanking, SEASON_POINTS } from '@/lib/stats'
 import { useStats } from '@/lib/store'
-import { playerNivel } from '@/lib/types'
+import { compareByPosition, playerNivel } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 export function LoginView() {
@@ -58,9 +58,7 @@ export function LoginView() {
 
   const roster = useMemo(
     () =>
-      [...players].sort((a, b) =>
-        displayName(a).localeCompare(displayName(b), 'pt-BR', { sensitivity: 'base' }),
-      ),
+      [...players].sort((a, b) => compareByPosition(a, b, displayName(a), displayName(b))),
     [players],
   )
   const linkedPlayer = useMemo(

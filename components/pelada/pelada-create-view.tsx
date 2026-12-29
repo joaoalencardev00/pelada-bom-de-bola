@@ -22,18 +22,20 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { PageLoading } from '@/components/ui/page-loading'
 import { StarRating } from '@/components/ui/star-rating'
 import { StickyFooter } from '@/components/ui/sticky-footer'
+import { StrengthSpread } from '@/components/ui/strength-spread'
 import { displayName, plural } from '@/lib/format'
 import {
   defaultTeamName,
   draftTeamStrength,
   drawDraftTeams,
+  formationOptions,
   MAX_PELADA_TEAMS,
   MIN_PELADA_TEAMS,
   type DraftDraw,
   type DraftTeam,
 } from '@/lib/pelada'
 import { useStats } from '@/lib/store'
-import { POSICAO_SIGLA, playerNivel } from '@/lib/types'
+import { compareByPosition, POSICAO_SIGLA, playerNivel } from '@/lib/types'
 import { cn } from '@/lib/utils'
 
 type CreateStep = 'pelada' | 'players' | 'sorteio' | 'teams'
@@ -42,11 +44,13 @@ const STEP_INDEX: Record<CreateStep, number> = { pelada: 1, players: 2, sorteio:
 const STEP_LABELS = ['Pelada', 'Jogadores', 'Sorteio', 'Times'] as const
 
 const PELADA_RULES = [
-  'O time que vence continua em campo e recebe o próximo da fila.',
-  'Quem perde vai para o fim da fila e espera a vez.',
-  'Em empate, os dois saem e os próximos da fila entram.',
-  'Sem número fixo de jogos: a pelada vai até você encerrar.',
+  'Quem fizer 2 gols primeiro ganha e fica; vencendo aos 10 minutos também ganha.',
+  'Empate no tempo pode ir para os pênaltis.',
+  'Quem perde vai para o fim da fila; em empate sem pênaltis, os dois saem.',
+  'Goleiros não são de ninguém: são coringas e revezam para quem está em quadra.',
 ]
+
+const LAST_FORMATION_KEY = 'pelada-bom-de-bola.ultima-formacao'
 
 export function PeladaCreateView() {
   const router = useRouter()
@@ -54,6 +58,8 @@ export function PeladaCreateView() {
   const [step, setStep] = useState<CreateStep>('pelada')
   const [name, setName] = useState('')
   const [teamCount, setTeamCount] = useState(4)
+  const [perTeam, setPerTeam] = useState(5)
+  const [formationTouched, setFormationTouched] = useState(false)
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [draftTeams, setDraftTeams] = useState<DraftTeam[] | null>(null)
   const [draw, setDraw] = useState<DraftDraw | null>(null)
@@ -68,6 +74,19 @@ export function PeladaCreateView() {
     setSelectedIds(confirmedIds.filter((id) => rosterIds.has(id)))
   }, [hydrated, players, confirmedIds])
 
+  // Lembra a última formação usada como sugestão inicial.
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(LAST_FORMATION_KEY)
+      if (!raw) return
+      const saved = JSON.parse(raw) as { teams?: number; perTeam?: number }
+      if (saved.teams) setTeamCount(Math.min(MAX_PELADA_TEAMS, Math.max(MIN_PELADA_TEAMS, saved.teams)))
+      if (saved.perTeam) setPerTeam(Math.max(2, saved.perTeam))
+    } catch {
+      // Sem formação salva: segue com o padrão.
+    }
+  }, [])
+
   // Quem for marcado como ausente sai da seleção na hora e não entra no sorteio.
   useEffect(() => {
     if (absentIds.length === 0) return
@@ -76,9 +95,7 @@ export function PeladaCreateView() {
 
   const roster = useMemo(
     () =>
-      [...players].sort((a, b) =>
-        displayName(a).localeCompare(displayName(b), 'pt-BR', { sensitivity: 'base' }),
-      ),
+      [...players].sort((a, b) => compareByPosition(a, b, displayName(a), displayName(b))),
     [players],
   )
 
@@ -98,10 +115,23 @@ export function PeladaCreateView() {
   if (!hydrated) return <PageLoading />
 
   const canContinueName = name.trim().length > 0
-  const canBuildTeams = selectedPlayers.length >= teamCount
+  const linePlayers = selectedPlayers.filter((player) => player.posicao !== 'Goleiro')
+  const goalkeeperPlayers = selectedPlayers.filter((player) => player.posicao === 'Goleiro')
+  const options = formationOptions(linePlayers.length)
+  const reservesCount = Math.max(0, linePlayers.length - teamCount * perTeam)
+  const canBuildTeams = linePlayers.length >= teamCount * 2 && perTeam >= 2
   const hasPositions = selectedPlayers.some((player) => player.posicao)
-  const perTeamMin = canBuildTeams ? Math.floor(selectedPlayers.length / teamCount) : 0
-  const perTeamMax = canBuildTeams ? Math.ceil(selectedPlayers.length / teamCount) : 0
+
+  function chooseFormation(teams: number, per: number) {
+    setTeamCount(teams)
+    setPerTeam(per)
+    setFormationTouched(true)
+    try {
+      window.localStorage.setItem(LAST_FORMATION_KEY, JSON.stringify({ teams, perTeam: per }))
+    } catch {
+      // Sem localStorage: a escolha vale só para esta pelada.
+    }
+  }
 
   const teamNames = draftTeams?.map((team, index) => team.name.trim() || defaultTeamName(index)) ?? []
   const hasEmptyTeam = draftTeams?.some((team) => team.roster.length === 0) ?? false
@@ -133,12 +163,14 @@ export function PeladaCreateView() {
       return
     }
     if (draftTeams) {
-      setDraw({
+      setDraw((prev) => ({
         teams: draftTeams,
         order: draftTeams.flatMap((team, teamIndex) =>
           team.roster.map((member) => ({ playerId: member.id, playerName: member.name, teamIndex })),
         ),
-      })
+        goalkeepers: prev?.goalkeepers ?? [],
+        reserves: prev?.reserves ?? [],
+      }))
     }
     setStep('sorteio')
   }
@@ -159,7 +191,7 @@ export function PeladaCreateView() {
   function startDraw() {
     if (!canBuildTeams) return
     setSelectedIds((prev) => prev.filter((id) => !absentIds.includes(id)))
-    const next = drawDraftTeams(selectedPlayers, teamCount)
+    const next = drawDraftTeams(selectedPlayers, teamCount, undefined, perTeam)
     setDraftTeams(next.teams)
     setDraw(next)
     setStep('sorteio')
@@ -167,7 +199,7 @@ export function PeladaCreateView() {
 
   function redraw() {
     if (!canBuildTeams) return
-    const next = drawDraftTeams(selectedPlayers, teamCount, draftTeams ?? undefined)
+    const next = drawDraftTeams(selectedPlayers, teamCount, draftTeams ?? undefined, perTeam)
     setDraftTeams(next.teams)
     setDraw(next)
     setStep('sorteio')
@@ -202,6 +234,8 @@ export function PeladaCreateView() {
         name: team.name.trim() || defaultTeamName(index),
         roster: team.roster.map((member) => ({ id: member.id, name: member.name })),
       })),
+      goalkeepers: (draw?.goalkeepers ?? []).map((gk) => ({ id: gk.id, name: gk.name })),
+      formation: { teams: teamCount, perTeam, reserves: draw?.reserves.length ?? reservesCount },
     })
     if (created) router.push(`/peladas/${created.id}`)
   }
@@ -320,8 +354,8 @@ export function PeladaCreateView() {
               Quem vai jogar a pelada?
             </h1>
             <p className="mt-2 max-w-[44ch] text-[14.5px] leading-relaxed text-subtle">
-              Toque em quem vai entrar em campo. O sorteio divide todo mundo entre os{' '}
-              {plural(teamCount, 'time', 'times')} equilibrando pelo nível de cada jogador.
+              Toque em quem vai entrar em campo. Goleiros não são de ninguém: ficam de fora da conta
+              como coringas. O sorteio divide a linha equilibrando pelas estrelas.
               {confirmedIds.length > 0 ? ' Quem confirmou presença já entrou selecionado.' : ''}
               {absentIds.length > 0
                 ? ' Quem está marcado como ausente não entra no sorteio; se chegar, toque em “Chegou”.'
@@ -430,6 +464,115 @@ export function PeladaCreateView() {
               </ul>
             )}
 
+
+            <section
+              aria-label="Possibilidades de formação"
+              className="mt-6 rounded-[24px] bg-card p-4 shadow-card sm:p-5"
+            >
+              <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-subtle">
+                Regra de montagem
+              </p>
+              <p className="mt-1.5 text-[14px] leading-snug text-subtle">
+                {plural(linePlayers.length, 'jogador de linha selecionado', 'jogadores de linha selecionados')}
+                {goalkeeperPlayers.length > 0
+                  ? ` e ${plural(goalkeeperPlayers.length, 'goleiro coringa', 'goleiros coringas')} (${goalkeeperPlayers.map((gk) => gk.name).join(', ')})`
+                  : ' e nenhum goleiro selecionado — a montagem segue assim mesmo, sem travar'}
+                . Escolha uma possibilidade ou ajuste na mão:
+              </p>
+
+              {options.length > 0 ? (
+                <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                  {options.slice(0, 6).map((option) => {
+                    const active = teamCount === option.teams && perTeam === option.perTeam
+                    return (
+                      <button
+                        key={`${option.teams}x${option.perTeam}`}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => chooseFormation(option.teams, option.perTeam)}
+                        className={cn(
+                          'rounded-2xl px-3 py-3 text-left transition active:scale-[0.98]',
+                          active
+                            ? 'gradient-primary text-white shadow-card'
+                            : 'bg-muted text-ink hover:bg-sky',
+                        )}
+                      >
+                        <span className="block text-[16px] font-extrabold leading-tight">
+                          {option.teams} times de {option.perTeam}
+                        </span>
+                        <span className={cn('mt-0.5 block text-[12px] font-semibold', active ? 'text-white/80' : 'text-subtle')}>
+                          {option.reserves === 0
+                            ? 'ninguém de fora'
+                            : `${plural(option.reserves, 'reserva', 'reservas')} de fora`}
+                        </span>
+                      </button>
+                    )
+                  })}
+                </div>
+              ) : (
+                <p className="mt-3 text-[13px] font-semibold text-subtle">
+                  Selecione pelo menos 4 jogadores de linha para ver as possibilidades.
+                </p>
+              )}
+
+              <div className="mt-4 grid grid-cols-2 gap-2.5">
+                <div className="flex items-center justify-between gap-2 rounded-2xl bg-muted px-3 py-2">
+                  <span className="text-[12px] font-bold uppercase tracking-wide text-subtle">Equipes</span>
+                  <span className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-label="Diminuir equipes"
+                      onClick={() => chooseFormation(Math.max(MIN_PELADA_TEAMS, teamCount - 1), perTeam)}
+                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95"
+                    >
+                      <Minus className="size-4" aria-hidden="true" />
+                    </button>
+                    <output className="w-7 text-center text-[19px] font-extrabold tabular-nums text-navy">{teamCount}</output>
+                    <button
+                      type="button"
+                      aria-label="Aumentar equipes"
+                      onClick={() => chooseFormation(Math.min(MAX_PELADA_TEAMS, teamCount + 1), perTeam)}
+                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95"
+                    >
+                      <Plus className="size-4" aria-hidden="true" />
+                    </button>
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 rounded-2xl bg-muted px-3 py-2">
+                  <span className="text-[12px] font-bold uppercase tracking-wide text-subtle">Por equipe</span>
+                  <span className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      aria-label="Diminuir pessoas por equipe"
+                      onClick={() => chooseFormation(teamCount, Math.max(2, perTeam - 1))}
+                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95"
+                    >
+                      <Minus className="size-4" aria-hidden="true" />
+                    </button>
+                    <output className="w-7 text-center text-[19px] font-extrabold tabular-nums text-navy">{perTeam}</output>
+                    <button
+                      type="button"
+                      aria-label="Aumentar pessoas por equipe"
+                      onClick={() => chooseFormation(teamCount, perTeam + 1)}
+                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95"
+                    >
+                      <Plus className="size-4" aria-hidden="true" />
+                    </button>
+                  </span>
+                </div>
+              </div>
+              <p className="mt-3 text-[12.5px] font-semibold text-subtle" aria-live="polite">
+                Formação escolhida: {teamCount} equipes de {perTeam}
+                {reservesCount > 0
+                  ? ` · ${plural(reservesCount, 'jogador fica', 'jogadores ficam')} de reserva no sorteio`
+                  : ' · todo mundo de linha entra'}
+                {goalkeeperPlayers.length > 0
+                  ? ` · ${plural(goalkeeperPlayers.length, 'goleiro coringa revezando', 'goleiros coringas revezando')}`
+                  : ''}
+                {!formationTouched ? ' · sugestão da última pelada, ajuste se quiser' : ''}
+              </p>
+            </section>
+
             <button
               type="button"
               onClick={() => {
@@ -448,14 +591,13 @@ export function PeladaCreateView() {
             <StickyFooter>
               {!canBuildTeams ? (
                 <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
-                  Selecione pelo menos {plural(teamCount, 'jogador', 'jogadores')} para formar{' '}
-                  {plural(teamCount, 'time', 'times')}.
+                  Selecione pelo menos {plural(teamCount * 2, 'jogador de linha', 'jogadores de linha')} para
+                  formar {plural(teamCount, 'time', 'times')} (goleiros não entram na conta).
                 </p>
               ) : (
                 <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
-                  {perTeamMin === perTeamMax
-                    ? `${plural(perTeamMin, 'jogador', 'jogadores')} por time`
-                    : `Times de ${perTeamMin} a ${perTeamMax} jogadores`}
+                  {teamCount} times de {perTeam}
+                  {reservesCount > 0 ? ` · ${plural(reservesCount, 'reserva', 'reservas')}` : ' · ninguém de fora'}
                   {hasPositions ? ' · sorteio por posição e estrelas' : ' · sorteio equilibrado pelas estrelas'}
                 </p>
               )}
@@ -486,6 +628,8 @@ export function PeladaCreateView() {
           <PeladaDrawStep
             teams={draw.teams}
             order={draw.order}
+            goalkeepers={draw.goalkeepers}
+            reserves={draw.reserves}
             onRedraw={redraw}
             onConfirm={() => setStep('teams')}
           />
@@ -497,8 +641,8 @@ export function PeladaCreateView() {
               Confira os times
             </h1>
             <p className="mt-2 max-w-[46ch] text-[14.5px] leading-relaxed text-subtle">
-              Edite os nomes ou toque em um jogador para passá-lo para o próximo time. Refazer o sorteio redistribui as
-              posições de linha; os goleiros continuam fixos.
+              Edite os nomes ou toque em um jogador para passá-lo para o próximo time. Goleiros são
+              coringas, sem time, e revezam para quem está em quadra.
             </p>
 
             <div className="mt-6 flex items-center justify-between gap-3 text-[11px] font-bold uppercase tracking-[0.16em] text-subtle">
@@ -512,6 +656,30 @@ export function PeladaCreateView() {
                 Sortear de novo
               </button>
             </div>
+
+            <StrengthSpread className="mt-3" rosters={draftTeams.map((team) => team.roster)} />
+
+            {draw && (draw.goalkeepers.length > 0 || draw.reserves.length > 0) ? (
+              <section aria-label="Goleiros coringas e reservas" className="mt-3 rounded-[24px] bg-card p-4 shadow-card sm:p-5">
+                {draw.goalkeepers.length > 0 ? (
+                  <p className="text-[13.5px] leading-snug text-subtle">
+                    <span className="font-extrabold text-navy">Goleiros coringas (de ninguém):</span>{' '}
+                    {draw.goalkeepers.map((gk) => gk.name).join(', ')} — revezam para os dois lados.
+                  </p>
+                ) : (
+                  <p className="text-[13.5px] leading-snug text-subtle">
+                    Sem goleiro coringa nesta pelada: quem estiver em quadra se vira no gol.
+                  </p>
+                )}
+                {draw.reserves.length > 0 ? (
+                  <p className="mt-2 text-[13.5px] leading-snug text-subtle">
+                    <span className="font-extrabold text-navy">Reservas de fora:</span>{' '}
+                    {draw.reserves.map((player) => player.name).join(', ')} — sortear de novo pode trocar
+                    quem fica de fora.
+                  </p>
+                ) : null}
+              </section>
+            ) : null}
 
             <div className="mt-3 grid gap-3 sm:grid-cols-2">
               {draftTeams.map((team, index) => {
@@ -552,7 +720,9 @@ export function PeladaCreateView() {
                       </div>
                     </div>
                     <ul className="divide-y divide-border">
-                      {team.roster.map((member) => (
+                      {[...team.roster]
+                        .sort((a, b) => compareByPosition(a, b, a.name, b.name))
+                        .map((member) => (
                         <li key={member.id}>
                           <button
                             type="button"
