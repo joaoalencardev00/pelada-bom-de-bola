@@ -15,6 +15,7 @@ import {
   defaultTeamName,
   getPeladaStatus,
   MAX_PELADA_TEAMS,
+  MIN_LINE_PER_TEAM,
   MIN_PELADA_TEAMS,
 } from './pelada'
 import { currentElapsedMs, displayName, uid } from './format'
@@ -1454,6 +1455,8 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       const inA = teamA.roster.some((member) => member.id === playerId)
       const inB = teamB.roster.some((member) => member.id === playerId)
       if (!inA && !inB) return prev
+      // Nenhum time fica com menos de 5 de linha (+ goleiro coringa).
+      if ((inA ? teamA : teamB).roster.length <= MIN_LINE_PER_TEAM) return prev
       if (inA) {
         const member = teamA.roster.find((m) => m.id === playerId)!
         return {

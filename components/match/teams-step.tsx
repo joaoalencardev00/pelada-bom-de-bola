@@ -5,6 +5,7 @@ import { StarRating } from '@/components/ui/star-rating'
 import { StickyFooter } from '@/components/ui/sticky-footer'
 import { StrengthSpread } from '@/components/ui/strength-spread'
 import { plural } from '@/lib/format'
+import { MIN_LINE_PER_TEAM } from '@/lib/pelada'
 import { teamLabel } from '@/lib/stats'
 import { useStats } from '@/lib/store'
 import { compareByPosition, playerNivel, type MatchTeam } from '@/lib/types'
@@ -18,7 +19,7 @@ export function TeamsStep() {
   if (!ongoing) return null
 
   const [teamA, teamB] = ongoing.teams
-  const ready = teamA.roster.length > 0 && teamB.roster.length > 0
+  const ready = teamA.roster.length >= MIN_LINE_PER_TEAM && teamB.roster.length >= MIN_LINE_PER_TEAM
   const total = teamA.roster.length + teamB.roster.length
 
   return (
@@ -82,7 +83,7 @@ export function TeamsStep() {
       <StickyFooter>
         {!ready ? (
           <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
-            Cada time precisa de pelo menos 1 jogador para começar.
+            Cada time precisa de pelo menos {MIN_LINE_PER_TEAM} jogadores de linha, mais o goleiro coringa, para começar.
           </p>
         ) : null}
         <button

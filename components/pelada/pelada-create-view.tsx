@@ -25,11 +25,14 @@ import { StickyFooter } from '@/components/ui/sticky-footer'
 import { StrengthSpread } from '@/components/ui/strength-spread'
 import { displayName, formatScheduleWhen, plural } from '@/lib/format'
 import {
+  clampFormation,
   defaultTeamName,
   draftTeamStrength,
   drawDraftTeams,
   formationOptions,
   MAX_PELADA_TEAMS,
+  MIN_LINE_PER_TEAM,
+  MIN_LINE_PLAYERS,
   MIN_PELADA_TEAMS,
   type DraftDraw,
   type DraftTeam,
@@ -48,6 +51,7 @@ const PELADA_RULES = [
   'Empate no tempo pode ir para os pênaltis.',
   'Quem perde vai para o fim da fila; em empate sem pênaltis, os dois saem.',
   'Goleiros não são de ninguém: são coringas e revezam para quem está em quadra.',
+  'Cada equipe tem pelo menos 5 jogadores de linha, mais o goleiro coringa.',
 ]
 
 const LAST_FORMATION_KEY = 'pelada-bom-de-bola.ultima-formacao'
@@ -101,7 +105,7 @@ export function PeladaCreateView() {
       if (!raw) return
       const saved = JSON.parse(raw) as { teams?: number; perTeam?: number }
       if (saved.teams) setTeamCount(Math.min(MAX_PELADA_TEAMS, Math.max(MIN_PELADA_TEAMS, saved.teams)))
-      if (saved.perTeam) setPerTeam(Math.max(2, saved.perTeam))
+      if (saved.perTeam) setPerTeam(Math.max(MIN_LINE_PER_TEAM, saved.perTeam))
     } catch {
       // Sem formação salva: segue com o padrão.
     }
@@ -132,44 +136,45 @@ export function PeladaCreateView() {
     [players, selectedIds],
   )
 
-  const lineCount = selectedPlayers.filter((player) => player.posicao !== 'Goleiro').length
-
-  // Se quem vai mudou e a formação escolhida ficou inviável, ajusta para o
-  // mais perto possível sem travar: equipes e pessoas por equipe encolhem
-  // até caber nos jogadores de linha selecionados.
-  useEffect(() => {
-    if (!hydrated || lineCount < 4) return
-    const maxTeams = Math.min(MAX_PELADA_TEAMS, Math.floor(lineCount / 2))
-    const nextTeams = Math.min(teamCount, maxTeams)
-    const maxPerTeam = Math.floor(lineCount / nextTeams)
-    const nextPerTeam = Math.min(perTeam, maxPerTeam)
-    if (nextTeams !== teamCount) setTeamCount(nextTeams)
-    if (nextPerTeam !== perTeam && nextPerTeam >= 2) setPerTeam(nextPerTeam)
-  }, [hydrated, lineCount, teamCount, perTeam])
-
   if (!hydrated) return <PageLoading />
 
   const canContinueName = name.trim().length > 0
   const linePlayers = selectedPlayers.filter((player) => player.posicao !== 'Goleiro')
   const goalkeeperPlayers = selectedPlayers.filter((player) => player.posicao === 'Goleiro')
   const options = formationOptions(linePlayers.length)
-  const reservesCount = Math.max(0, linePlayers.length - teamCount * perTeam)
-  const canBuildTeams = linePlayers.length >= teamCount * 2 && perTeam >= 2
+  // Formação efetiva: a desejada (salva ou escolhida) ajustada ao que cabe em
+  // quem confirmou, sempre com pelo menos 5 de linha por equipe + goleiro.
+  // Se alguém desconfirmar, ela encolhe sem travar; se voltar, restaura.
+  const formation = clampFormation(linePlayers.length, teamCount, perTeam)
+  const effectiveTeamCount = formation.teams
+  const effectivePerTeam = formation.perTeam
+  const reservesCount = formation.reserves
+  const missingLinePlayers = Math.max(0, MIN_LINE_PLAYERS - linePlayers.length)
+  const maxTeamsAllowed =
+    linePlayers.length >= MIN_LINE_PLAYERS
+      ? Math.min(MAX_PELADA_TEAMS, Math.floor(linePlayers.length / MIN_LINE_PER_TEAM))
+      : MIN_PELADA_TEAMS
+  const maxPerTeamAllowed =
+    linePlayers.length >= MIN_LINE_PLAYERS
+      ? Math.floor(linePlayers.length / effectiveTeamCount)
+      : MIN_LINE_PER_TEAM
+  const canBuildTeams = linePlayers.length >= MIN_LINE_PLAYERS
   const hasPositions = selectedPlayers.some((player) => player.posicao)
 
   function chooseFormation(teams: number, per: number) {
-    setTeamCount(teams)
-    setPerTeam(per)
+    const next = clampFormation(linePlayers.length, teams, per)
+    setTeamCount(next.teams)
+    setPerTeam(next.perTeam)
     setFormationTouched(true)
     try {
-      window.localStorage.setItem(LAST_FORMATION_KEY, JSON.stringify({ teams, perTeam: per }))
+      window.localStorage.setItem(LAST_FORMATION_KEY, JSON.stringify({ teams: next.teams, perTeam: next.perTeam }))
     } catch {
       // Sem localStorage: a escolha vale só para esta pelada.
     }
   }
 
   const teamNames = draftTeams?.map((team, index) => team.name.trim() || defaultTeamName(index)) ?? []
-  const hasEmptyTeam = draftTeams?.some((team) => team.roster.length === 0) ?? false
+  const hasEmptyTeam = draftTeams?.some((team) => team.roster.length < MIN_LINE_PER_TEAM) ?? false
   const hasDuplicateNames =
     teamNames.length > 0 &&
     new Set(teamNames.map((value) => value.toLocaleLowerCase('pt-BR'))).size !== teamNames.length
@@ -179,7 +184,7 @@ export function PeladaCreateView() {
       ? `${draftTeams[0].name.trim() || defaultTeamName(0)} x ${draftTeams[1].name.trim() || defaultTeamName(1)}`
       : ''
   const createHint = hasEmptyTeam
-    ? 'Todos os times precisam de pelo menos 1 jogador.'
+    ? `Todos os times precisam de pelo menos ${MIN_LINE_PER_TEAM} jogadores de linha, mais o goleiro coringa.`
     : hasDuplicateNames
       ? 'Use nomes diferentes para cada time.'
       : ''
@@ -226,7 +231,7 @@ export function PeladaCreateView() {
   function startDraw() {
     if (!canBuildTeams) return
     setSelectedIds((prev) => prev.filter((id) => !absentIds.includes(id)))
-    const next = drawDraftTeams(selectedPlayers, teamCount, undefined, perTeam)
+    const next = drawDraftTeams(selectedPlayers, effectiveTeamCount, undefined, effectivePerTeam)
     setDraftTeams(next.teams)
     setDraw(next)
     setStep('sorteio')
@@ -234,7 +239,7 @@ export function PeladaCreateView() {
 
   function redraw() {
     if (!canBuildTeams) return
-    const next = drawDraftTeams(selectedPlayers, teamCount, draftTeams ?? undefined, perTeam)
+    const next = drawDraftTeams(selectedPlayers, effectiveTeamCount, draftTeams ?? undefined, effectivePerTeam)
     setDraftTeams(next.teams)
     setDraw(next)
     setStep('sorteio')
@@ -245,6 +250,7 @@ export function PeladaCreateView() {
       if (!prev || prev.length === 0) return prev
       const fromIndex = prev.findIndex((team) => team.roster.some((member) => member.id === playerId))
       if (fromIndex < 0) return prev
+      if (prev[fromIndex].roster.length <= MIN_LINE_PER_TEAM) return prev
       const member = prev[fromIndex].roster.find((item) => item.id === playerId)!
       const toIndex = (fromIndex + 1) % prev.length
       return prev.map((team, index) => {
@@ -271,7 +277,7 @@ export function PeladaCreateView() {
         roster: team.roster.map((member) => ({ id: member.id, name: member.name })),
       })),
       goalkeepers: (draw?.goalkeepers ?? []).map((gk) => ({ id: gk.id, name: gk.name })),
-      formation: { teams: teamCount, perTeam, reserves: draw?.reserves.length ?? reservesCount },
+      formation: { teams: effectiveTeamCount, perTeam: effectivePerTeam, reserves: draw?.reserves.length ?? reservesCount },
     })
     if (created) router.push(`/peladas/${created.id}`)
   }
@@ -341,7 +347,7 @@ export function PeladaCreateView() {
               {options.length > 0 ? (
                 <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
                   {options.slice(0, 6).map((option) => {
-                    const active = teamCount === option.teams && perTeam === option.perTeam
+                    const active = effectiveTeamCount === option.teams && effectivePerTeam === option.perTeam
                     return (
                       <button
                         key={`${option.teams}x${option.perTeam}`}
@@ -356,7 +362,7 @@ export function PeladaCreateView() {
                         )}
                       >
                         <span className="block text-[16px] font-extrabold leading-tight">
-                          {option.teams} times de {option.perTeam}
+                          {option.teams} times de {option.perTeam} + goleiro
                         </span>
                         <span className={cn('mt-0.5 block text-[12px] font-semibold', active ? 'text-white/80' : 'text-subtle')}>
                           {option.reserves === 0
@@ -368,8 +374,10 @@ export function PeladaCreateView() {
                   })}
                 </div>
               ) : (
-                <p className="mt-3 text-[13px] font-semibold text-subtle">
-                  Selecione pelo menos 4 jogadores de linha para ver as possibilidades.
+                <p className="mt-3 rounded-2xl bg-red-50 px-4 py-3 text-[13.5px] font-semibold leading-snug text-red-800 ring-1 ring-red-200" role="alert">
+                  Faltam {plural(missingLinePlayers, 'jogador de linha', 'jogadores de linha')} para
+                  fechar 2 times de {MIN_LINE_PER_TEAM} + goleiro. Cada equipe tem pelo menos{' '}
+                  {MIN_LINE_PER_TEAM} de linha, então volte às confirmações e selecione mais gente.
                 </p>
               )}
 
@@ -380,17 +388,19 @@ export function PeladaCreateView() {
                     <button
                       type="button"
                       aria-label="Diminuir equipes"
-                      onClick={() => chooseFormation(Math.max(MIN_PELADA_TEAMS, teamCount - 1), perTeam)}
-                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95"
+                      disabled={!canBuildTeams || effectiveTeamCount <= MIN_PELADA_TEAMS}
+                      onClick={() => chooseFormation(effectiveTeamCount - 1, effectivePerTeam)}
+                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95 disabled:pointer-events-none disabled:opacity-35"
                     >
                       <Minus className="size-4" aria-hidden="true" />
                     </button>
-                    <output className="w-7 text-center text-[19px] font-extrabold tabular-nums text-navy">{teamCount}</output>
+                    <output className="w-7 text-center text-[19px] font-extrabold tabular-nums text-navy">{effectiveTeamCount}</output>
                     <button
                       type="button"
                       aria-label="Aumentar equipes"
-                      onClick={() => chooseFormation(Math.min(MAX_PELADA_TEAMS, teamCount + 1), perTeam)}
-                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95"
+                      disabled={!canBuildTeams || effectiveTeamCount >= maxTeamsAllowed}
+                      onClick={() => chooseFormation(effectiveTeamCount + 1, effectivePerTeam)}
+                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95 disabled:pointer-events-none disabled:opacity-35"
                     >
                       <Plus className="size-4" aria-hidden="true" />
                     </button>
@@ -402,17 +412,19 @@ export function PeladaCreateView() {
                     <button
                       type="button"
                       aria-label="Diminuir pessoas por equipe"
-                      onClick={() => chooseFormation(teamCount, Math.max(2, perTeam - 1))}
-                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95"
+                      disabled={!canBuildTeams || effectivePerTeam <= MIN_LINE_PER_TEAM}
+                      onClick={() => chooseFormation(effectiveTeamCount, effectivePerTeam - 1)}
+                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95 disabled:pointer-events-none disabled:opacity-35"
                     >
                       <Minus className="size-4" aria-hidden="true" />
                     </button>
-                    <output className="w-7 text-center text-[19px] font-extrabold tabular-nums text-navy">{perTeam}</output>
+                    <output className="w-7 text-center text-[19px] font-extrabold tabular-nums text-navy">{effectivePerTeam}</output>
                     <button
                       type="button"
                       aria-label="Aumentar pessoas por equipe"
-                      onClick={() => chooseFormation(teamCount, perTeam + 1)}
-                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95"
+                      disabled={!canBuildTeams || effectivePerTeam >= maxPerTeamAllowed}
+                      onClick={() => chooseFormation(effectiveTeamCount, effectivePerTeam + 1)}
+                      className="grid size-10 place-items-center rounded-full bg-card text-ink transition hover:bg-sky active:scale-95 disabled:pointer-events-none disabled:opacity-35"
                     >
                       <Plus className="size-4" aria-hidden="true" />
                     </button>
@@ -420,7 +432,7 @@ export function PeladaCreateView() {
                 </div>
               </div>
               <p className="mt-3 text-[12.5px] font-semibold text-subtle" aria-live="polite">
-                Formação escolhida: {teamCount} equipes de {perTeam}
+                Formação escolhida: {effectiveTeamCount} equipes de {effectivePerTeam} de linha + goleiro
                 {reservesCount > 0
                   ? ` · ${plural(reservesCount, 'jogador fica', 'jogadores ficam')} de reserva no sorteio`
                   : ' · todo mundo de linha entra'}
@@ -455,12 +467,12 @@ export function PeladaCreateView() {
                 </p>
               ) : !canBuildTeams ? (
                 <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
-                  Essa formação não cabe em quem confirmou: diminua as equipes ou volte e selecione mais
-                  gente.
+                  Faltam {plural(missingLinePlayers, 'jogador de linha', 'jogadores de linha')} para
+                  fechar 2 times de {MIN_LINE_PER_TEAM} + goleiro: volte e selecione mais gente.
                 </p>
               ) : (
                 <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
-                  {teamCount} times de {perTeam}
+                  {effectiveTeamCount} times de {effectivePerTeam} + goleiro
                   {reservesCount > 0 ? ` · ${plural(reservesCount, 'reserva', 'reservas')}` : ' · ninguém de fora'}
                   {hasPositions ? ' · sorteio por posição e estrelas' : ' · sorteio equilibrado pelas estrelas'}
                 </p>
@@ -620,10 +632,10 @@ export function PeladaCreateView() {
             </button>
 
             <StickyFooter>
-              {linePlayers.length < 4 ? (
+              {linePlayers.length < MIN_LINE_PLAYERS ? (
                 <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
-                  Selecione pelo menos 4 jogadores de linha para definir as equipes (goleiros não entram
-                  na conta).
+                  Faltam {plural(missingLinePlayers, 'jogador de linha', 'jogadores de linha')} para
+                  fechar 2 times de {MIN_LINE_PER_TEAM} + goleiro (goleiros não entram na conta).
                 </p>
               ) : (
                 <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
@@ -636,7 +648,7 @@ export function PeladaCreateView() {
               )}
               <button
                 type="button"
-                disabled={linePlayers.length < 4}
+                disabled={selectedPlayers.length === 0}
                 onClick={() => setStep('pelada')}
                 className="gradient-primary flex h-14 w-full items-center justify-center gap-2 rounded-2xl text-[15.5px] font-bold text-white shadow-soft transition hover:brightness-110 active:scale-[0.99] disabled:pointer-events-none disabled:opacity-40"
               >

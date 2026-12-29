@@ -12,6 +12,10 @@ import {
 
 export const MIN_PELADA_TEAMS = 2
 export const MAX_PELADA_TEAMS = 8
+/** Mínimo de jogadores de linha por equipe, mais o goleiro coringa. */
+export const MIN_LINE_PER_TEAM = 5
+/** Mínimo de jogadores de linha para fechar 2 equipes de 5. */
+export const MIN_LINE_PLAYERS = MIN_PELADA_TEAMS * MIN_LINE_PER_TEAM
 export const POINTS_WIN = 3
 export const POINTS_DRAW = 1
 
@@ -246,21 +250,48 @@ export interface FormationOption {
 
 /**
  * Possibilidades de formação a partir de quem confirmou de linha (goleiros
- * fora da conta): quantas equipes e quantas pessoas por equipe, incluindo
- * quantos ficam de reserva quando a divisão não fecha. Opções sem ninguém de
- * fora vêm primeiro; depois, menos reservas e equipes mais cheias.
+ * fora da conta, como coringas): quantas equipes e quantas pessoas de linha
+ * por equipe, sempre com pelo menos 5 de linha por equipe (+ goleiro),
+ * incluindo quantos ficam de reserva quando a divisão não fecha. Para cada
+ * número de equipes entram a formação mais cheia que cabe e a mínima de 5,
+ * quando são diferentes. Opções sem ninguém de fora vêm primeiro; depois,
+ * menos reservas e equipes mais cheias. Com menos de 10 de linha não fecha
+ * nem 2 equipes de 5, então não há opção válida.
  */
 export function formationOptions(lineCount: number): FormationOption[] {
-  if (lineCount < 4) return []
+  if (lineCount < MIN_LINE_PLAYERS) return []
+  const maxTeams = Math.min(MAX_PELADA_TEAMS, Math.floor(lineCount / MIN_LINE_PER_TEAM))
   const options: FormationOption[] = []
-  for (let teams = MIN_PELADA_TEAMS; teams <= MAX_PELADA_TEAMS; teams += 1) {
-    const perTeam = Math.floor(lineCount / teams)
-    if (perTeam < 2) continue
-    options.push({ teams, perTeam, reserves: lineCount - teams * perTeam })
+  for (let teams = MIN_PELADA_TEAMS; teams <= maxTeams; teams += 1) {
+    const fullest = Math.floor(lineCount / teams)
+    for (const perTeam of new Set([fullest, MIN_LINE_PER_TEAM])) {
+      options.push({ teams, perTeam, reserves: lineCount - teams * perTeam })
+    }
   }
   return options.sort(
     (a, b) => a.reserves - b.reserves || b.perTeam - a.perTeam || b.teams - a.teams,
   )
+}
+
+/**
+ * Ajusta uma formação desejada (ex.: salva da última pelada, ou escolhida
+ * antes de alguém desconfirmar) para a válida mais perto que cabe em quem
+ * confirmou de linha: equipes limitadas a confirmados ÷ 5 e nunca menos de
+ * 5 de linha por equipe. Com menos de 10 de linha, devolve a formação mínima
+ * 2 x 5 apenas como referência — ela não cabe e não deve ser sorteada.
+ */
+export function clampFormation(lineCount: number, teams: number, perTeam: number): FormationOption {
+  if (lineCount < MIN_LINE_PLAYERS) {
+    return { teams: MIN_PELADA_TEAMS, perTeam: MIN_LINE_PER_TEAM, reserves: 0 }
+  }
+  const maxTeams = Math.min(MAX_PELADA_TEAMS, Math.floor(lineCount / MIN_LINE_PER_TEAM))
+  const nextTeams = Math.min(maxTeams, Math.max(MIN_PELADA_TEAMS, Math.round(teams) || MIN_PELADA_TEAMS))
+  const maxPerTeam = Math.floor(lineCount / nextTeams)
+  const nextPerTeam = Math.min(
+    maxPerTeam,
+    Math.max(MIN_LINE_PER_TEAM, Math.round(perTeam) || MIN_LINE_PER_TEAM),
+  )
+  return { teams: nextTeams, perTeam: nextPerTeam, reserves: lineCount - nextTeams * nextPerTeam }
 }
 
 interface DraftCandidate {

@@ -7,6 +7,7 @@ import { PlayerFormSheet } from '@/components/roster/player-form-sheet'
 import { EmptyState } from '@/components/ui/empty-state'
 import { StickyFooter } from '@/components/ui/sticky-footer'
 import { displayName, plural } from '@/lib/format'
+import { MIN_LINE_PER_TEAM, MIN_LINE_PLAYERS } from '@/lib/pelada'
 import { useStats } from '@/lib/store'
 import { compareByPosition } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -27,7 +28,8 @@ export function SelectStep() {
   const selectedPlayers = players.filter((player) => selected.includes(player.id))
   const lineCount = selectedPlayers.filter((player) => player.posicao !== 'Goleiro').length
   const goalkeeperCount = selectedPlayers.length - lineCount
-  const canContinue = lineCount >= 2
+  const canContinue = lineCount >= MIN_LINE_PLAYERS
+  const missingLinePlayers = Math.max(0, MIN_LINE_PLAYERS - lineCount)
 
   return (
     <div className="pb-36">
@@ -164,8 +166,8 @@ export function SelectStep() {
       <StickyFooter>
         <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
           {canContinue
-            ? `${lineCount} de linha = 2 times de ${Math.floor(lineCount / 2)}${lineCount % 2 ? ' e 1 a mais em um deles' : ''}${goalkeeperCount ? ` · ${goalkeeperCount} ${goalkeeperCount === 1 ? 'goleiro coringa' : 'goleiros coringas'}, de ninguém` : ''}`
-            : 'Selecione pelo menos 2 jogadores de linha (goleiros não entram na conta).'}
+            ? `${lineCount} de linha = 2 times de ${Math.floor(lineCount / 2)} + goleiro${lineCount % 2 ? ' e 1 a mais em um deles' : ''}${goalkeeperCount ? ` · ${goalkeeperCount} ${goalkeeperCount === 1 ? 'goleiro coringa' : 'goleiros coringas'}, de ninguém` : ''}`
+            : `Faltam ${plural(missingLinePlayers, 'jogador de linha', 'jogadores de linha')} para fechar 2 times de ${MIN_LINE_PER_TEAM} + goleiro (goleiros não entram na conta).`}
         </p>
         <button
           type="button"
