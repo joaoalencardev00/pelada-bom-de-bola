@@ -11,12 +11,14 @@ import { SectionLabel } from '@/components/ui/section-label'
 import { useStats } from '@/lib/store'
 import { buildSeasonRanking, eventScore, teamLabel } from '@/lib/stats'
 import { plural } from '@/lib/format'
+import { ScheduleSection } from '@/components/pelada/schedule-section'
+import { formatScheduleWhen } from '@/lib/format'
 import { PeladaSpotlight } from './pelada-spotlight'
 import { RecentMatchRow } from './recent-matches'
 import { RecordsCard } from './records-card'
 
 export function HomeView() {
-  const { hydrated, players, matches, ongoing, confirmedIds, absentIds, startSetup, isAdmin, serverMode, syncStatus } =
+  const { hydrated, players, matches, ongoing, confirmedIds, absentIds, nextSchedule, startSetup, isAdmin, serverMode, syncStatus } =
     useStats()
   const router = useRouter()
   const [confirmNew, setConfirmNew] = useState(false)
@@ -190,6 +192,8 @@ export function HomeView() {
           ) : null}
         </div>
 
+        <ScheduleSection variant="home" />
+
         <section className="mt-7" aria-label="Presença e ranking">
           <div className="grid gap-3 sm:grid-cols-2">
             <Link
@@ -206,9 +210,11 @@ export function HomeView() {
                 <span className="mt-0.5 block truncate text-[12.5px] font-medium text-subtle">
                   {!hydrated
                     ? 'Quem vai na próxima pelada?'
-                    : confirmedCount > 0
-                      ? `${plural(confirmedCount, 'confirmado', 'confirmados')}${absentCount > 0 ? ` · ${plural(absentCount, 'ausente', 'ausentes')}` : ''} para a próxima pelada`
-                      : 'Marque quem confirmou para a próxima'}
+                    : nextSchedule
+                      ? `${nextSchedule.name} · ${formatScheduleWhen(nextSchedule.startsAt)}${confirmedCount > 0 ? ` · ${plural(confirmedCount, 'confirmado', 'confirmados')}` : ''}`
+                      : confirmedCount > 0
+                        ? `${plural(confirmedCount, 'confirmado', 'confirmados')}${absentCount > 0 ? ` · ${plural(absentCount, 'ausente', 'ausentes')}` : ''} para a próxima pelada`
+                        : 'Marque quem confirmou para a próxima'}
                 </span>
               </span>
               <ChevronRight

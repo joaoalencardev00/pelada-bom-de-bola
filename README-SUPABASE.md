@@ -7,6 +7,7 @@ Com o servidor ligado, o app ganha:
 - **Presença com três estados**: confirmado, sem resposta e **ausente** (faltou, marcado pelo admin na hora do jogo; quem está ausente não entra na seleção nem no sorteio, e volta com um toque em "Chegou" se aparecer atrasado).
 - **Login normal** (aba **Login**): qualquer pessoa cria conta com e-mail/senha, vincula o próprio nome do elenco, vê "minhas stats" (jogos, gols, assistências, vitórias, pontos e estrelas) e confirma a própria presença.
 - **Pedir para ser admin**: dois amigos podem pedir na tela **Admin**; o organizador aprova ou recusa ali mesmo. Limite de **3 admins aprovados** no total. Pedido pendente ou recusado não escreve nada.
+- **Agendar pelada**: o admin agenda a próxima com data, hora, local e observação. Ela aparece em destaque na home e na lista de peladas, a presença e o pagamento valem para ela (a tela de presença mostra o dia, a hora e o local), e dá para mandar no WhatsApp com o link de presença. No dia, o admin toca em "Começar esta pelada" e cai no fluxo de confirmações → definição das equipes → sorteio, com nome e data aproveitados.
 - **Leitura pública**: a galera vê tudo sem conta. Login é opção, não barreira.
 
 Papéis, resumindo: **visitante** vê tudo e confirma presença pelo link; **conta normal logada** vê as estatísticas e confirma a própria presença; **admin pendente** aguarda aprovação; **admin aprovado** cadastra/edita jogadores e estrelas, marca ausência, confere quem pagou e aprova pedidos.
@@ -20,8 +21,10 @@ Sem configurar nada, o app continua funcionando 100% local neste aparelho, como 
    2. `supabase/migracao-admins.sql` — admins aprovados, pedidos e limite de 3.
    3. `supabase/migracao-login.sql` — login normal e vínculo com o jogador.
    4. `supabase/migracao-pagamento.sql` — bolinha de quem pagou na presença (só admin marca).
+   5. `supabase/migracao-cronometro.sql` — cronômetro de 10 minutos sincronizado pelo servidor.
+   6. `supabase/migracao-agendamento.sql` — agendar pelada com data, hora e local.
    
-   Ou rode `supabase/schema.sql` inteiro de uma vez, que já inclui as três. Tudo é idempotente: pode rodar de novo sem apagar dados.
+   Ou rode `supabase/schema.sql` inteiro de uma vez, que já inclui todas. Tudo é idempotente: pode rodar de novo sem apagar dados.
 2. Publique o site atualizado (suba o código e faça redeploy no Vercel).
 3. Abra o site, entre em **Admin** com a sua conta de sempre e toque em **"Ativar meu admin"**. Isso registra você como o primeiro admin aprovado. Faça isso logo depois de rodar o SQL: enquanto não houver admin aprovado, a primeira conta conectada pode se ativar.
 4. No painel do Supabase, em **Authentication > Sign In / Providers > Email**, deixe **"Allow new users to sign up" LIGADO**. Com o fluxo de aprovação, o cadastro de contas precisa ficar ligado para os amigos criarem conta e pedirem admin (e para o login normal). A proteção agora é a aprovação: conta nova nasce sem poder nenhum.
@@ -89,6 +92,7 @@ Se você já tinha elenco e histórico salvos no seu celular, eles **sobem para 
 ## Como a sincronização funciona (resumo honesto)
 
 - Ao abrir o app, os dados vêm do servidor. Ao alterar algo, o app envia para o servidor em seguida. Se dois aparelhos editarem ao mesmo tempo, vale o último a salvar.
+- **Agendamentos** sincronizam na tabela `scheduled_peladas` (migração `supabase/migracao-agendamento.sql`): leitura pública, só admin aprovado agenda, edita e cancela. Sem a migração, o agendamento fica no aparelho do admin e sobe depois, sem quebrar o resto. A presença e o pagamento são uma lista só, valendo para o agendamento mais próximo; ao limpar a lista para a próxima pelada, confirmações, ausências e pagamentos zeram juntos, como antes.
 - O **jogo em andamento** (ao vivo) sincroniza na tabela `live_match` (migração `supabase/migracao-cronometro.sql`): o cronômetro de 10 minutos guarda os marcos no servidor (iniciado em, pausado, acumulado), corrigidos pelo relógio do servidor, então qualquer aparelho mostra o mesmo tempo restante e fechar o celular não perde o tempo. Só admin aprovado controla o cronômetro e registra o jogo; a galera acompanha. Sem a migração, o jogo ao vivo continua só no aparelho, com os marcos salvos localmente. Ao encerrar, a partida entra no histórico e sincroniza.
 - Se o servidor estiver inacessível (sem internet, por exemplo), o app segue funcionando local e sincroniza depois. Na tela inicial aparece um aviso discreto do estado da sincronização.
 - **Presença por link é confiança entre amigos**: quem tem o link pode confirmar ou desconfirmar qualquer nome do elenco, porque não há como provar quem é quem sem login. Ausência, não: só admin aprovado marca ou desfaz. Conta logada com nome vinculado só confirma a própria presença.

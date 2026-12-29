@@ -172,6 +172,10 @@ export interface Pelada {
   id: string
   name: string
   createdAt: number
+  /** Data/hora para a qual a pelada foi agendada, quando nasceu de um agendamento. */
+  scheduledFor?: number
+  /** Local/quadra do agendamento, quando informado. */
+  location?: string
   teams: PeladaTeam[]
   /** Goleiros coringas: não são de nenhum time, revezam para quem está em quadra. */
   goalkeepers?: TeamPlayer[]
@@ -226,4 +230,26 @@ export interface OngoingMatch {
   updatedAt?: number
   /** Preenchido quando o jogo em andamento pertence a uma pelada. */
   pelada: OngoingPelada | null
+}
+
+/**
+ * Pelada agendada: data, hora e local definidos pelo admin antes do dia.
+ * A presença e o pagamento atuais valem para o agendamento mais próximo;
+ * no dia, o admin começa a pelada a partir dele e o agendamento é consumido.
+ */
+export interface ScheduledPelada {
+  id: string
+  name: string
+  /** Início marcado (ms epoch, relógio local de quem agendou). */
+  startsAt: number
+  location?: string
+  notes?: string
+  createdAt: number
+}
+
+export interface ScheduledPeladaInput {
+  name: string
+  startsAt: number
+  location?: string
+  notes?: string
 }

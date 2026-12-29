@@ -1,5 +1,5 @@
 import type { AdminRecord, AdminSession } from './admin'
-import type { AttendanceMarks, Match, OngoingMatch, PaymentMarks, Pelada, Player } from './types'
+import type { AttendanceMarks, Match, OngoingMatch, PaymentMarks, Pelada, Player, ScheduledPelada } from './types'
 
 const PREFIX = 'pelada-bom-de-bola.v1'
 const LEGACY_PREFIX = 'marcolada-stats.v1'
@@ -9,6 +9,7 @@ export const STORAGE_KEYS = {
   matches: `${PREFIX}.matches`,
   ongoing: `${PREFIX}.ongoing`,
   peladas: `${PREFIX}.peladas`,
+  schedules: `${PREFIX}.schedules`,
   attendance: `${PREFIX}.attendance`,
   payments: `${PREFIX}.payments`,
   admin: `${PREFIX}.admin`,
@@ -103,6 +104,8 @@ export interface StoredSnapshot {
   matches: Match[]
   ongoing: OngoingMatch | null
   peladas: Pelada[]
+  /** Peladas agendadas, da mais próxima para a mais distante. */
+  schedules: ScheduledPelada[]
   /** Presença da próxima pelada: confirmado/ausente por jogador (ausente do mapa = pendente). */
   attendance: AttendanceMarks
   /** Conferência de pagamento: só quem pagou entra no mapa. */
@@ -123,6 +126,7 @@ export function loadSnapshot(): StoredSnapshot {
     matches: read<Match[]>(STORAGE_KEYS.matches) ?? [],
     ongoing: ongoing ? { ...ongoing, pelada: ongoing.pelada ?? null } : null,
     peladas: read<Pelada[]>(STORAGE_KEYS.peladas) ?? [],
+    schedules: (read<ScheduledPelada[]>(STORAGE_KEYS.schedules) ?? []).sort((a, b) => a.startsAt - b.startsAt),
     attendance: readAttendance(),
     payments: readPayments(),
     admin: read<AdminRecord>(STORAGE_KEYS.admin),

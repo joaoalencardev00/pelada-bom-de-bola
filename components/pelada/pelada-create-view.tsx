@@ -23,7 +23,7 @@ import { PageLoading } from '@/components/ui/page-loading'
 import { StarRating } from '@/components/ui/star-rating'
 import { StickyFooter } from '@/components/ui/sticky-footer'
 import { StrengthSpread } from '@/components/ui/strength-spread'
-import { displayName, plural } from '@/lib/format'
+import { displayName, formatScheduleWhen, plural } from '@/lib/format'
 import {
   defaultTeamName,
   draftTeamStrength,
@@ -40,8 +40,8 @@ import { cn } from '@/lib/utils'
 
 type CreateStep = 'pelada' | 'players' | 'sorteio' | 'teams'
 
-const STEP_INDEX: Record<CreateStep, number> = { pelada: 1, players: 2, sorteio: 3, teams: 4 }
-const STEP_LABELS = ['Pelada', 'Jogadores', 'Sorteio', 'Times'] as const
+const STEP_INDEX: Record<CreateStep, number> = { players: 1, pelada: 2, sorteio: 3, teams: 4 }
+const STEP_LABELS = ['Confirmações', 'Pelada', 'Sorteio', 'Times'] as const
 
 const PELADA_RULES = [
   'Quem fizer 2 gols primeiro ganha e fica; vencendo aos 10 minutos também ganha.',
@@ -54,8 +54,9 @@ const LAST_FORMATION_KEY = 'pelada-bom-de-bola.ultima-formacao'
 
 export function PeladaCreateView() {
   const router = useRouter()
-  const { hydrated, players, confirmedIds, absentIds, setAttendance, addPlayer, createPelada, isAdmin } = useStats()
-  const [step, setStep] = useState<CreateStep>('pelada')
+  const { hydrated, players, confirmedIds, absentIds, schedules, setAttendance, addPlayer, createPelada, isAdmin } = useStats()
+  const [step, setStep] = useState<CreateStep>('players')
+  const [scheduleId, setScheduleId] = useState<string | null>(null)
   const [name, setName] = useState('')
   const [teamCount, setTeamCount] = useState(4)
   const [perTeam, setPerTeam] = useState(5)
@@ -73,6 +74,25 @@ export function PeladaCreateView() {
     const rosterIds = new Set(players.map((player) => player.id))
     setSelectedIds(confirmedIds.filter((id) => rosterIds.has(id)))
   }, [hydrated, players, confirmedIds])
+
+  // Vindo de um agendamento ("Começar esta pelada"): aproveita nome e data.
+  useEffect(() => {
+    try {
+      const id = new URLSearchParams(window.location.search).get('agendamento')
+      if (id) setScheduleId(id)
+    } catch {
+      // Sem parâmetro: criação comum, sem agendamento.
+    }
+  }, [])
+
+  const schedule = schedules.find((item) => item.id === scheduleId) ?? null
+  const scheduleNameRef = useRef<string | null>(null)
+  useEffect(() => {
+    if (schedule && scheduleNameRef.current !== schedule.id) {
+      scheduleNameRef.current = schedule.id
+      setName((prev) => prev || schedule.name)
+    }
+  }, [schedule])
 
   // Lembra a última formação usada como sugestão inicial.
   useEffect(() => {
@@ -112,6 +132,21 @@ export function PeladaCreateView() {
     [players, selectedIds],
   )
 
+  const lineCount = selectedPlayers.filter((player) => player.posicao !== 'Goleiro').length
+
+  // Se quem vai mudou e a formação escolhida ficou inviável, ajusta para o
+  // mais perto possível sem travar: equipes e pessoas por equipe encolhem
+  // até caber nos jogadores de linha selecionados.
+  useEffect(() => {
+    if (!hydrated || lineCount < 4) return
+    const maxTeams = Math.min(MAX_PELADA_TEAMS, Math.floor(lineCount / 2))
+    const nextTeams = Math.min(teamCount, maxTeams)
+    const maxPerTeam = Math.floor(lineCount / nextTeams)
+    const nextPerTeam = Math.min(perTeam, maxPerTeam)
+    if (nextTeams !== teamCount) setTeamCount(nextTeams)
+    if (nextPerTeam !== perTeam && nextPerTeam >= 2) setPerTeam(nextPerTeam)
+  }, [hydrated, lineCount, teamCount, perTeam])
+
   if (!hydrated) return <PageLoading />
 
   const canContinueName = name.trim().length > 0
@@ -150,16 +185,16 @@ export function PeladaCreateView() {
       : ''
 
   function goBack() {
-    if (step === 'pelada') {
+    if (step === 'players') {
       router.push('/peladas')
       return
     }
-    if (step === 'players') {
-      setStep('pelada')
+    if (step === 'pelada') {
+      setStep('players')
       return
     }
     if (step === 'sorteio') {
-      setStep('players')
+      setStep('pelada')
       return
     }
     if (draftTeams) {
@@ -176,12 +211,12 @@ export function PeladaCreateView() {
   }
 
   const backLabel =
-    step === 'pelada'
+    step === 'players'
       ? 'Voltar às peladas'
-      : step === 'players'
-        ? 'Voltar para a pelada'
+      : step === 'pelada'
+        ? 'Voltar para as confirmações'
         : step === 'sorteio'
-          ? 'Voltar para os jogadores'
+          ? 'Voltar para a definição da pelada'
           : 'Voltar para o sorteio'
 
   function toggleSelected(playerId: string) {
@@ -230,6 +265,7 @@ export function PeladaCreateView() {
     if (!draftTeams || !canCreate) return
     const created = createPelada({
       name: name.trim(),
+      ...(schedule ? { schedule } : {}),
       teams: draftTeams.map((team, index) => ({
         name: team.name.trim() || defaultTeamName(index),
         roster: team.roster.map((member) => ({ id: member.id, name: member.name })),
@@ -257,7 +293,18 @@ export function PeladaCreateView() {
               Como vai ser a pelada?
             </h1>
             <p className="mt-2 max-w-[44ch] text-[14.5px] leading-relaxed text-subtle">
-              Dê um nome, escolha quantos times entram em campo e convoque quem vai jogar.
+              Com quem confirmou, defina quantas equipes dá para fazer pelo seu critério. Goleiros ficam
+              fora da conta, como coringas.
+            </p>
+            <p className="mt-3 rounded-2xl bg-sky/50 px-4 py-3 text-[13px] font-semibold leading-snug text-subtle ring-1 ring-brand/15">
+              {plural(linePlayers.length, 'jogador de linha confirmado', 'jogadores de linha confirmados')}
+              {goalkeeperPlayers.length > 0
+                ? ` e ${plural(goalkeeperPlayers.length, 'goleiro coringa', 'goleiros coringas')} (${goalkeeperPlayers.map((gk) => gk.name).join(', ')})`
+                : ' e nenhum goleiro confirmado'}
+              {schedule
+                ? ` · agendada para ${formatScheduleWhen(schedule.startsAt)}${schedule.location ? ` · ${schedule.location}` : ''}`
+                : ''}
+              . Voltando, você ajusta quem vai e as possibilidades recalculam.
             </p>
 
             <label
@@ -275,195 +322,6 @@ export function PeladaCreateView() {
               placeholder="Ex.: Pelada de quinta"
               className="mt-2 h-14 w-full rounded-2xl bg-card px-4 text-[16px] font-bold text-navy shadow-card ring-1 ring-border outline-none transition placeholder:font-semibold placeholder:text-subtle/60 focus:ring-2 focus:ring-brand"
             />
-
-            <div className="mt-5 flex items-center justify-between gap-3 rounded-[24px] bg-card p-4 shadow-card sm:p-5">
-              <div className="min-w-0">
-                <p id="team-count-label" className="text-[11px] font-bold uppercase tracking-[0.18em] text-subtle">
-                  Times
-                </p>
-                <p className="mt-1 text-[13px] leading-snug text-subtle">
-                  {plural(teamCount, 'time', 'times')} · quem ganha fica
-                </p>
-              </div>
-              <div role="group" aria-labelledby="team-count-label" className="flex shrink-0 items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setTeamCount((value) => Math.max(MIN_PELADA_TEAMS, value - 1))}
-                  disabled={teamCount <= MIN_PELADA_TEAMS}
-                  aria-label="Diminuir número de times"
-                  className="grid size-12 place-items-center rounded-full bg-muted text-ink transition hover:bg-sky active:scale-95 disabled:pointer-events-none disabled:opacity-35"
-                >
-                  <Minus className="size-5" aria-hidden="true" />
-                </button>
-                <output
-                  aria-live="polite"
-                  className="w-9 text-center text-[24px] font-extrabold tabular-nums text-navy"
-                >
-                  {teamCount}
-                </output>
-                <button
-                  type="button"
-                  onClick={() => setTeamCount((value) => Math.min(MAX_PELADA_TEAMS, value + 1))}
-                  disabled={teamCount >= MAX_PELADA_TEAMS}
-                  aria-label="Aumentar número de times"
-                  className="grid size-12 place-items-center rounded-full bg-muted text-ink transition hover:bg-sky active:scale-95 disabled:pointer-events-none disabled:opacity-35"
-                >
-                  <Plus className="size-5" aria-hidden="true" />
-                </button>
-              </div>
-            </div>
-
-            <section
-              aria-label="Regra da pelada"
-              className="mt-5 rounded-[24px] bg-sky/50 p-4 ring-1 ring-brand/15 sm:p-5"
-            >
-              <p className="text-[10.5px] font-bold uppercase tracking-[0.18em] text-brand">Regra da pelada</p>
-              <p className="mt-1.5 text-[17px] font-extrabold leading-tight text-navy">Quem ganha fica</p>
-              <ul className="mt-3 flex flex-col gap-1.5">
-                {PELADA_RULES.map((rule) => (
-                  <li key={rule} className="flex gap-2 text-[13px] leading-snug text-subtle">
-                    <span aria-hidden="true" className="mt-1.5 size-1.5 shrink-0 rounded-full bg-brand" />
-                    <span>{rule}</span>
-                  </li>
-                ))}
-              </ul>
-            </section>
-
-            <StickyFooter>
-              {!canContinueName ? (
-                <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
-                  Dê um nome à pelada para continuar.
-                </p>
-              ) : null}
-              <button
-                type="button"
-                disabled={!canContinueName}
-                onClick={() => setStep('players')}
-                className="gradient-primary flex h-14 w-full items-center justify-center gap-2 rounded-2xl text-[15.5px] font-bold text-white shadow-soft transition hover:brightness-110 active:scale-[0.99] disabled:pointer-events-none disabled:opacity-40"
-              >
-                Escolher jogadores
-                <ArrowRight className="size-[18px]" aria-hidden="true" />
-              </button>
-            </StickyFooter>
-          </div>
-        ) : null}
-
-        {step === 'players' ? (
-          <div className="pb-36">
-            <h1 className="mt-3 text-[27px] font-extrabold leading-[1.1] tracking-[-0.025em] text-balance text-navy">
-              Quem vai jogar a pelada?
-            </h1>
-            <p className="mt-2 max-w-[44ch] text-[14.5px] leading-relaxed text-subtle">
-              Toque em quem vai entrar em campo. Goleiros não são de ninguém: ficam de fora da conta
-              como coringas. O sorteio divide a linha equilibrando pelas estrelas.
-              {confirmedIds.length > 0 ? ' Quem confirmou presença já entrou selecionado.' : ''}
-              {absentIds.length > 0
-                ? ' Quem está marcado como ausente não entra no sorteio; se chegar, toque em “Chegou”.'
-                : ''}
-            </p>
-
-            <div className="mt-6 flex items-center justify-between gap-3">
-              <span className="text-[11px] font-bold uppercase tracking-[0.18em] text-subtle">Jogadores</span>
-              <span
-                aria-live="polite"
-                className={cn(
-                  'rounded-full px-3 py-1.5 text-[12px] font-bold tabular-nums transition-colors',
-                  selectedPlayers.length > 0 ? 'bg-sky text-brand' : 'bg-muted text-subtle',
-                )}
-              >
-                {plural(selectedPlayers.length, 'selecionado', 'selecionados')}
-              </span>
-            </div>
-
-            {roster.length === 0 ? (
-              <div className="mt-3 rounded-[28px] bg-card shadow-card">
-                <EmptyState
-                  icon={<UsersRound className="size-6" strokeWidth={1.9} />}
-                  title="Elenco vazio"
-                  description="Cadastre o primeiro jogador para montar os times da pelada."
-                />
-              </div>
-            ) : (
-              <ul className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                {roster.map((player) => {
-                  const isAbsent = absentIds.includes(player.id)
-                  const active = !isAbsent && selectedIds.includes(player.id)
-                  const name = displayName(player)
-                  if (isAbsent) {
-                    return (
-                      <li
-                        key={player.id}
-                        className="rounded-2xl bg-red-50 p-2 opacity-80 shadow-card ring-1 ring-red-200"
-                      >
-                        <p className="flex min-h-9 items-center gap-2 px-1.5 text-[14px] font-bold text-ink">
-                          <UserX className="size-4 shrink-0 text-red-700" aria-hidden="true" />
-                          <span className="truncate line-through decoration-red-400 decoration-2">{name}</span>
-                          <span className="ml-auto shrink-0 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-red-700">
-                            ausente
-                          </span>
-                        </p>
-                        {isAdmin ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setAttendance(player.id, 'confirmed')
-                              toggleSelected(player.id)
-                            }}
-                            aria-label={`${name} chegou: tirar de ausente e selecionar`}
-                            className="mt-1 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl bg-brand text-[12.5px] font-bold text-white transition hover:brightness-110 active:scale-95"
-                          >
-                            <UserCheck className="size-4" aria-hidden="true" />
-                            Chegou
-                          </button>
-                        ) : null}
-                      </li>
-                    )
-                  }
-                  return (
-                    <li key={player.id} className="relative">
-                      <button
-                        type="button"
-                        aria-pressed={active}
-                        onClick={() => toggleSelected(player.id)}
-                        className={cn(
-                          'flex h-13 w-full items-center gap-2.5 rounded-2xl px-3.5 text-left text-[14.5px] font-bold transition active:scale-[0.98]',
-                          isAdmin && 'pr-13',
-                          active
-                            ? 'gradient-primary text-white shadow-card'
-                            : 'bg-card text-ink shadow-card ring-1 ring-border/70 hover:bg-sky/60',
-                        )}
-                      >
-                        <span
-                          className={cn(
-                            'grid size-5 shrink-0 place-items-center rounded-full border-2 transition-colors',
-                            active ? 'border-white bg-white text-brand' : 'border-border text-transparent',
-                          )}
-                          aria-hidden="true"
-                        >
-                          <Check className="size-3" strokeWidth={3.5} />
-                        </span>
-                        <span className="truncate">{name}</span>
-                      </button>
-                      {isAdmin ? (
-                        <button
-                          type="button"
-                          aria-label={`Marcar ${name} como ausente: faltou`}
-                          title="Faltou"
-                          onClick={() => setAttendance(player.id, 'absent')}
-                          className={cn(
-                            'absolute right-1.5 top-1/2 grid size-10 -translate-y-1/2 place-items-center rounded-full transition active:scale-90',
-                            active ? 'bg-white/15 text-white' : 'bg-red-50 text-red-700 ring-1 ring-red-200',
-                          )}
-                        >
-                          <UserX className="size-4" aria-hidden="true" />
-                        </button>
-                      ) : null}
-                    </li>
-                  )
-                })}
-              </ul>
-            )}
-
 
             <section
               aria-label="Possibilidades de formação"
@@ -573,6 +431,179 @@ export function PeladaCreateView() {
               </p>
             </section>
 
+
+            <section
+              aria-label="Regra da pelada"
+              className="mt-5 rounded-[24px] bg-sky/50 p-4 ring-1 ring-brand/15 sm:p-5"
+            >
+              <p className="text-[10.5px] font-bold uppercase tracking-[0.18em] text-brand">Regra da pelada</p>
+              <p className="mt-1.5 text-[17px] font-extrabold leading-tight text-navy">Quem ganha fica</p>
+              <ul className="mt-3 flex flex-col gap-1.5">
+                {PELADA_RULES.map((rule) => (
+                  <li key={rule} className="flex gap-2 text-[13px] leading-snug text-subtle">
+                    <span aria-hidden="true" className="mt-1.5 size-1.5 shrink-0 rounded-full bg-brand" />
+                    <span>{rule}</span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+
+            <StickyFooter>
+              {!canContinueName ? (
+                <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
+                  Dê um nome à pelada para sortear.
+                </p>
+              ) : !canBuildTeams ? (
+                <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
+                  Essa formação não cabe em quem confirmou: diminua as equipes ou volte e selecione mais
+                  gente.
+                </p>
+              ) : (
+                <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
+                  {teamCount} times de {perTeam}
+                  {reservesCount > 0 ? ` · ${plural(reservesCount, 'reserva', 'reservas')}` : ' · ninguém de fora'}
+                  {hasPositions ? ' · sorteio por posição e estrelas' : ' · sorteio equilibrado pelas estrelas'}
+                </p>
+              )}
+              <button
+                type="button"
+                disabled={!canContinueName || !canBuildTeams}
+                onClick={startDraw}
+                className="gradient-primary flex h-14 w-full items-center justify-center gap-2 rounded-2xl text-[15.5px] font-bold text-white shadow-soft transition hover:brightness-110 active:scale-[0.99] disabled:pointer-events-none disabled:opacity-40"
+              >
+                <Shuffle className="size-[18px]" aria-hidden="true" />
+                Sortear times
+              </button>
+            </StickyFooter>
+          </div>
+        ) : null}
+
+        {step === 'players' ? (
+          <div className="pb-36">
+            <h1 className="mt-3 text-[27px] font-extrabold leading-[1.1] tracking-[-0.025em] text-balance text-navy">
+              Quem confirmou e vai jogar?
+            </h1>
+            <p className="mt-2 max-w-[44ch] text-[14.5px] leading-relaxed text-subtle">
+              Primeiro as confirmações: ajuste quem vai entrar em campo. Depois você define quantas
+              equipes dá para fazer. Goleiros não são de ninguém: ficam de fora da conta como coringas.
+              {confirmedIds.length > 0 ? ' Quem confirmou presença já entrou selecionado.' : ''}
+              {absentIds.length > 0
+                ? ' Quem está marcado como ausente não entra no sorteio; se chegar, toque em “Chegou”.'
+                : ''}
+            </p>
+
+            {schedule ? (
+              <p className="mt-4 rounded-2xl bg-sky/50 px-4 py-3 text-[13px] font-semibold leading-snug text-subtle ring-1 ring-brand/15">
+                Começando <span className="font-extrabold text-navy">{schedule.name}</span>, agendada para{' '}
+                <span className="capitalize">{formatScheduleWhen(schedule.startsAt)}</span>
+                {schedule.location ? ` · ${schedule.location}` : ''}. Quem confirmou presença já entrou
+                selecionado.
+              </p>
+            ) : null}
+
+            <div className="mt-6 flex items-center justify-between gap-3">
+              <span className="text-[11px] font-bold uppercase tracking-[0.18em] text-subtle">Jogadores</span>
+              <span
+                aria-live="polite"
+                className={cn(
+                  'rounded-full px-3 py-1.5 text-[12px] font-bold tabular-nums transition-colors',
+                  selectedPlayers.length > 0 ? 'bg-sky text-brand' : 'bg-muted text-subtle',
+                )}
+              >
+                {plural(selectedPlayers.length, 'selecionado', 'selecionados')}
+              </span>
+            </div>
+
+            {roster.length === 0 ? (
+              <div className="mt-3 rounded-[28px] bg-card shadow-card">
+                <EmptyState
+                  icon={<UsersRound className="size-6" strokeWidth={1.9} />}
+                  title="Elenco vazio"
+                  description="Cadastre o primeiro jogador para montar os times da pelada."
+                />
+              </div>
+            ) : (
+              <ul className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-3">
+                {roster.map((player) => {
+                  const isAbsent = absentIds.includes(player.id)
+                  const active = !isAbsent && selectedIds.includes(player.id)
+                  const name = displayName(player)
+                  if (isAbsent) {
+                    return (
+                      <li
+                        key={player.id}
+                        className="rounded-2xl bg-red-50 p-2 opacity-80 shadow-card ring-1 ring-red-200"
+                      >
+                        <p className="flex min-h-9 items-center gap-2 px-1.5 text-[14px] font-bold text-ink">
+                          <UserX className="size-4 shrink-0 text-red-700" aria-hidden="true" />
+                          <span className="truncate line-through decoration-red-400 decoration-2">{name}</span>
+                          <span className="ml-auto shrink-0 rounded-full bg-red-100 px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide text-red-700">
+                            ausente
+                          </span>
+                        </p>
+                        {isAdmin ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAttendance(player.id, 'confirmed')
+                              toggleSelected(player.id)
+                            }}
+                            aria-label={`${name} chegou: tirar de ausente e selecionar`}
+                            className="mt-1 flex min-h-11 w-full items-center justify-center gap-1.5 rounded-xl bg-brand text-[12.5px] font-bold text-white transition hover:brightness-110 active:scale-95"
+                          >
+                            <UserCheck className="size-4" aria-hidden="true" />
+                            Chegou
+                          </button>
+                        ) : null}
+                      </li>
+                    )
+                  }
+                  return (
+                    <li key={player.id} className="relative">
+                      <button
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => toggleSelected(player.id)}
+                        className={cn(
+                          'flex h-13 w-full items-center gap-2.5 rounded-2xl px-3.5 text-left text-[14.5px] font-bold transition active:scale-[0.98]',
+                          isAdmin && 'pr-13',
+                          active
+                            ? 'gradient-primary text-white shadow-card'
+                            : 'bg-card text-ink shadow-card ring-1 ring-border/70 hover:bg-sky/60',
+                        )}
+                      >
+                        <span
+                          className={cn(
+                            'grid size-5 shrink-0 place-items-center rounded-full border-2 transition-colors',
+                            active ? 'border-white bg-white text-brand' : 'border-border text-transparent',
+                          )}
+                          aria-hidden="true"
+                        >
+                          <Check className="size-3" strokeWidth={3.5} />
+                        </span>
+                        <span className="truncate">{name}</span>
+                      </button>
+                      {isAdmin ? (
+                        <button
+                          type="button"
+                          aria-label={`Marcar ${name} como ausente: faltou`}
+                          title="Faltou"
+                          onClick={() => setAttendance(player.id, 'absent')}
+                          className={cn(
+                            'absolute right-1.5 top-1/2 grid size-10 -translate-y-1/2 place-items-center rounded-full transition active:scale-90',
+                            active ? 'bg-white/15 text-white' : 'bg-red-50 text-red-700 ring-1 ring-red-200',
+                          )}
+                        >
+                          <UserX className="size-4" aria-hidden="true" />
+                        </button>
+                      ) : null}
+                    </li>
+                  )
+                })}
+              </ul>
+            )}
+
+
             <button
               type="button"
               onClick={() => {
@@ -589,26 +620,28 @@ export function PeladaCreateView() {
             </button>
 
             <StickyFooter>
-              {!canBuildTeams ? (
+              {linePlayers.length < 4 ? (
                 <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
-                  Selecione pelo menos {plural(teamCount * 2, 'jogador de linha', 'jogadores de linha')} para
-                  formar {plural(teamCount, 'time', 'times')} (goleiros não entram na conta).
+                  Selecione pelo menos 4 jogadores de linha para definir as equipes (goleiros não entram
+                  na conta).
                 </p>
               ) : (
                 <p className="mb-2 text-center text-[12.5px] font-medium text-subtle">
-                  {teamCount} times de {perTeam}
-                  {reservesCount > 0 ? ` · ${plural(reservesCount, 'reserva', 'reservas')}` : ' · ninguém de fora'}
-                  {hasPositions ? ' · sorteio por posição e estrelas' : ' · sorteio equilibrado pelas estrelas'}
+                  {plural(linePlayers.length, 'jogador de linha', 'jogadores de linha')}
+                  {goalkeeperPlayers.length > 0
+                    ? ` · ${plural(goalkeeperPlayers.length, 'goleiro coringa', 'goleiros coringas')}`
+                    : ' · nenhum goleiro'}
+                  {' — agora defina quantas equipes dá para fazer'}
                 </p>
               )}
               <button
                 type="button"
-                disabled={!canBuildTeams}
-                onClick={startDraw}
+                disabled={linePlayers.length < 4}
+                onClick={() => setStep('pelada')}
                 className="gradient-primary flex h-14 w-full items-center justify-center gap-2 rounded-2xl text-[15.5px] font-bold text-white shadow-soft transition hover:brightness-110 active:scale-[0.99] disabled:pointer-events-none disabled:opacity-40"
               >
-                <Shuffle className="size-[18px]" aria-hidden="true" />
-                Sortear times
+                Definir as equipes
+                <ArrowRight className="size-[18px]" aria-hidden="true" />
               </button>
             </StickyFooter>
 

@@ -93,3 +93,31 @@ export function timerTargetMs(timer: MatchTimer): number {
 export function timerRemainingMs(timer: MatchTimer, now: number = Date.now()): number {
   return timerTargetMs(timer) - currentElapsedMs(timer, now)
 }
+
+/** Hora no formato da pelada: 19h, 19h30. */
+export function formatTimeOfDay(ts: number): string {
+  const date = new Date(ts)
+  const minutes = date.getMinutes()
+  return minutes === 0 ? `${date.getHours()}h` : `${date.getHours()}h${String(minutes).padStart(2, '0')}`
+}
+
+/**
+ * Quando é a pelada agendada, em português: "hoje, quinta · 19h30",
+ * "amanhã, sexta · 20h" ou "quinta, 2 de janeiro · 19h30".
+ */
+export function formatScheduleWhen(ts: number, now: number = Date.now()): string {
+  const date = new Date(ts)
+  const today = new Date(now)
+  const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+  const diffDays = Math.round((startOfDay(date) - startOfDay(today)) / 86400000)
+  const weekday = WEEKDAYS_LONG[date.getDay()]
+  const day =
+    diffDays === 0
+      ? `hoje, ${weekday}`
+      : diffDays === 1
+        ? `amanhã, ${weekday}`
+        : diffDays === -1
+          ? `ontem, ${weekday}`
+          : `${weekday}, ${date.getDate()} de ${MONTHS_LONG[date.getMonth()]}`
+  return `${day} · ${formatTimeOfDay(ts)}`
+}

@@ -9,6 +9,7 @@ import { PageLoading } from '@/components/ui/page-loading'
 import { SectionLabel } from '@/components/ui/section-label'
 import { formatShortDate, plural } from '@/lib/format'
 import { getPeladaStatus } from '@/lib/pelada'
+import { ScheduleSection } from '@/components/pelada/schedule-section'
 import { useStats } from '@/lib/store'
 
 export function PeladasView() {
@@ -50,6 +51,8 @@ export function PeladasView() {
     <main className="min-h-dvh pb-16">
       <div className="mx-auto w-full max-w-[720px] px-5">
         <PageHeader title="Peladas" subtitle={subtitle} backHref="/" backLabel="Voltar ao início" />
+
+        <ScheduleSection variant="lista" />
 
         {total === 0 ? (
           <div className="rounded-[28px] bg-card shadow-card">

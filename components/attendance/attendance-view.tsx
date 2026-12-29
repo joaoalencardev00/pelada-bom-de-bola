@@ -19,7 +19,7 @@ import { EmptyState } from '@/components/ui/empty-state'
 import { PageHeader } from '@/components/ui/page-header'
 import { PageLoading } from '@/components/ui/page-loading'
 import { StickyFooter } from '@/components/ui/sticky-footer'
-import { displayName, initials, plural } from '@/lib/format'
+import { displayName, formatScheduleWhen, initials, plural } from '@/lib/format'
 import { useStats } from '@/lib/store'
 import { compareByPosition, playerNivel, type AttendanceStatus } from '@/lib/types'
 import { cn } from '@/lib/utils'
@@ -41,6 +41,7 @@ export function AttendanceView() {
     setAttendance,
     setAllConfirmed,
     clearAttendance,
+    nextSchedule,
     startSetup,
     isAdmin,
     adminEmail,
@@ -75,7 +76,9 @@ export function AttendanceView() {
 
   async function sharePresenceLink() {
     const url = `${window.location.origin}/presenca`
-    const text = `Confirma presença na próxima pelada tocando no seu nome: ${url}`
+    const text = nextSchedule
+      ? `${nextSchedule.name} marcada: ${formatScheduleWhen(nextSchedule.startsAt)}${nextSchedule.location ? `, em ${nextSchedule.location}` : ''}. Confirma presença tocando no seu nome: ${url}`
+      : `Confirma presença na próxima pelada tocando no seu nome: ${url}`
     if (navigator.share) {
       try {
         await navigator.share({ title: 'Presença — Pelada Bom de Bola!', text, url })
@@ -122,8 +125,19 @@ export function AttendanceView() {
         >
           <p className="flex items-center gap-2 text-[15px] font-extrabold leading-tight text-navy">
             <CalendarCheck2 className="size-5 shrink-0 text-brand" aria-hidden="true" />
-            Quem confirmou para a próxima pelada?
+            {nextSchedule
+              ? `Presença para ${nextSchedule.name}`
+              : 'Quem confirmou para a próxima pelada?'}
           </p>
+          {nextSchedule ? (
+            <p className="mt-1.5 text-[13.5px] font-bold capitalize leading-snug text-ink">
+              {formatScheduleWhen(nextSchedule.startsAt)}
+              {nextSchedule.location ? ` · ${nextSchedule.location}` : ''}
+              {nextSchedule.notes ? (
+                <span className="block text-[12.5px] font-medium normal-case text-subtle">{nextSchedule.notes}</span>
+              ) : null}
+            </p>
+          ) : null}
           <p className="mt-1.5 text-[13px] leading-snug text-subtle">
             {serverMode
               ? 'Toque no seu nome para confirmar. A lista sincroniza entre aparelhos: mande o link desta tela no grupo e cada um confirma do próprio celular, sem login. Ao começar uma partida ou criar uma pelada, os confirmados já entram selecionados.'

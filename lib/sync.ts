@@ -1,5 +1,5 @@
 import type { SupabaseClient } from '@supabase/supabase-js'
-import type { AttendanceMarks, Match, OngoingMatch, PaymentMarks, Pelada, Player } from './types'
+import type { AttendanceMarks, Match, OngoingMatch, PaymentMarks, Pelada, Player, ScheduledPelada } from './types'
 
 /**
  * Sincronização com o Supabase — estratégia simples, de propósito:
@@ -34,6 +34,11 @@ import type { AttendanceMarks, Match, OngoingMatch, PaymentMarks, Pelada, Player
  * - Se o servidor estiver inacessível, o app continua funcionando local e
  *   tenta enviar de novo na próxima alteração ou abertura.
  *
+ * - Peladas agendadas sincronizam na tabela scheduled_peladas (migração em
+ *   supabase/migracao-agendamento.sql), leitura pública e escrita só do
+ *   admin aprovado. Sem a migração, o agendamento fica neste aparelho e
+ *   sobe depois, sem quebrar o resto da sincronização.
+ *
  * O jogo em andamento (ongoing) sincroniza numa linha única da tabela
  * live_match (migração em supabase/migracao-cronometro.sql): o admin grava
  * os marcos do cronômetro (iniciado em, pausado, acumulado, alvo de 10 min)
@@ -46,6 +51,10 @@ export interface SyncSnapshot {
   players: Player[]
   matches: Match[]
   peladas: Pelada[]
+  /** Peladas agendadas, da mais próxima para a mais distante. */
+  schedules: ScheduledPelada[]
+  /** false quando o servidor ainda não tem a tabela scheduled_peladas. */
+  schedulesAvailable?: boolean
   /** Presença: confirmado/ausente por jogador (ausente do mapa = pendente). */
   attendance: AttendanceMarks
   /** Conferência de pagamento: só quem pagou entra no mapa. */
@@ -67,6 +76,7 @@ export interface KnownIds {
   players: string[]
   matches: string[]
   peladas: string[]
+  schedules: string[]
   starAdjustments: string[]
 }
 
@@ -74,6 +84,7 @@ export const EMPTY_KNOWN_IDS: KnownIds = {
   players: [],
   matches: [],
   peladas: [],
+  schedules: [],
   starAdjustments: [],
 }
 
@@ -82,6 +93,7 @@ export function snapshotKnownIds(snapshot: SyncSnapshot): KnownIds {
     players: snapshot.players.map((player) => player.id),
     matches: snapshot.matches.map((match) => match.id),
     peladas: snapshot.peladas.map((pelada) => pelada.id),
+    schedules: snapshot.schedules.map((schedule) => schedule.id),
     starAdjustments: Object.keys(snapshot.starAdjustments),
   }
 }
@@ -91,6 +103,7 @@ export function snapshotHasData(snapshot: SyncSnapshot): boolean {
     snapshot.players.length > 0 ||
     snapshot.matches.length > 0 ||
     snapshot.peladas.length > 0 ||
+    snapshot.schedules.length > 0 ||
     Object.keys(snapshot.starAdjustments).length > 0
   )
 }
@@ -183,10 +196,11 @@ async function fetchAttendanceRows(
 
 /** Baixa tudo do servidor. Lança erro se estiver inacessível. */
 export async function fetchRemote(supabase: SupabaseClient): Promise<SyncSnapshot> {
-  const [players, matches, peladas, attendance, starAdjustments] = await Promise.all([
+  const [players, matches, peladas, schedules, attendance, starAdjustments] = await Promise.all([
     supabase.from('players').select('id, data'),
     supabase.from('matches').select('id, data'),
     supabase.from('peladas').select('id, data'),
+    supabase.from('scheduled_peladas').select('id, data'),
     fetchAttendanceRows(supabase),
     supabase.from('star_adjustments').select('source_id, applied_at'),
   ])
@@ -194,6 +208,13 @@ export async function fetchRemote(supabase: SupabaseClient): Promise<SyncSnapsho
   const playerRows = unwrap(players) as DataRow<Player>[]
   const matchRows = unwrap(matches) as DataRow<Match>[]
   const peladaRows = unwrap(peladas) as DataRow<Pelada>[]
+  // Tabela de agendamentos ainda não criada (migração não rodada): o resto
+  // baixa normalmente e os agendamentos locais são preservados por quem chama.
+  const schedulesAvailable = !schedules.error
+  if (schedules.error && !isMissingSchedulesTable(schedules.error.message)) {
+    throw new Error(schedules.error.message)
+  }
+  const scheduleRows = (schedules.data ?? []) as DataRow<ScheduledPelada>[]
   const attendanceRows = attendance.rows
   const adjustmentRows = unwrap(starAdjustments) as { source_id: string; applied_at: number }[]
 
@@ -203,6 +224,8 @@ export async function fetchRemote(supabase: SupabaseClient): Promise<SyncSnapsho
     // Histórico sempre da mais recente para a mais antiga, como no modo local.
     matches: matchRows.map((row) => row.data).sort((a, b) => b.endedAt - a.endedAt),
     peladas: peladaRows.map((row) => row.data).sort((a, b) => b.createdAt - a.createdAt),
+    schedules: scheduleRows.map((row) => row.data).sort((a, b) => a.startsAt - b.startsAt),
+    schedulesAvailable,
     attendance: Object.fromEntries(
       attendanceRows
         .filter((row) => knownPlayerIds.has(row.player_id) && row.status !== 'pending')
@@ -255,12 +278,21 @@ export async function pushRemote(
   snapshot: SyncSnapshot,
   knownIds: KnownIds,
   options: { attendanceOnly?: boolean } = {},
-): Promise<{ knownIds: KnownIds; attendanceStatusSaved: boolean; attendancePaidSaved: boolean }> {
+): Promise<{ knownIds: KnownIds; attendanceStatusSaved: boolean; attendancePaidSaved: boolean; schedulesSaved: boolean }> {
+  let schedulesSaved = true
   if (!options.attendanceOnly) {
     // Elenco primeiro: a presença referencia jogadores (chave estrangeira).
     await upsertRows(supabase, 'players', snapshot.players)
     await upsertRows(supabase, 'matches', snapshot.matches)
     await upsertRows(supabase, 'peladas', snapshot.peladas)
+    // Agendamentos: sem a tabela (migração não rodada), ficam neste aparelho
+    // e o resto da sincronização segue normalmente.
+    try {
+      await upsertRows(supabase, 'scheduled_peladas', snapshot.schedules)
+    } catch (error) {
+      if (!isMissingSchedulesTable(error instanceof Error ? error.message : '')) throw error
+      schedulesSaved = false
+    }
 
     const adjustmentRows = Object.entries(snapshot.starAdjustments).map(([sourceId, appliedAt]) => ({
       source_id: sourceId,
@@ -286,13 +318,21 @@ export async function pushRemote(
     const current = snapshotKnownIds(snapshot)
     await deleteRemoved(supabase, 'matches', 'id', knownIds.matches, current.matches)
     await deleteRemoved(supabase, 'peladas', 'id', knownIds.peladas, current.peladas)
+    if (schedulesSaved) {
+      try {
+        await deleteRemoved(supabase, 'scheduled_peladas', 'id', knownIds.schedules ?? [], current.schedules)
+      } catch (error) {
+        if (!isMissingSchedulesTable(error instanceof Error ? error.message : '')) throw error
+        schedulesSaved = false
+      }
+    }
     await deleteRemoved(supabase, 'star_adjustments', 'source_id', knownIds.starAdjustments, current.starAdjustments)
     // Jogador por último: apagar um jogador apaga a presença dele em cascata.
     await deleteRemoved(supabase, 'players', 'id', knownIds.players, current.players)
-    return { knownIds: current, attendanceStatusSaved, attendancePaidSaved }
+    return { knownIds: current, attendanceStatusSaved, attendancePaidSaved, schedulesSaved }
   }
 
-  return { knownIds, attendanceStatusSaved, attendancePaidSaved }
+  return { knownIds, attendanceStatusSaved, attendancePaidSaved, schedulesSaved }
 }
 
 /**
@@ -366,6 +406,14 @@ async function pushAttendance(
   return { statusSaved: false, paidSaved: false }
 }
 
+
+/** true quando o erro indica que a tabela de agendamentos ainda não existe. */
+export function isMissingSchedulesTable(message: string): boolean {
+  return (
+    message.includes('scheduled_peladas') &&
+    (message.includes('schema cache') || message.includes('does not exist') || message.includes('relation'))
+  )
+}
 
 /** true quando o erro indica que a tabela live_match ainda não existe. */
 export function isMissingLiveMatchTable(message: string): boolean {

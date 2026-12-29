@@ -57,6 +57,8 @@ import type {
   PeladaGame,
   PeladaTeam,
   Player,
+  ScheduledPelada,
+  ScheduledPeladaInput,
   PlayerInput,
   TeamId,
   TeamPlayer,
@@ -175,6 +177,8 @@ function distributeTeams(
 
 export interface CreatePeladaInput {
   name: string
+  /** Agendamento que deu origem à pelada: data/hora e local são aproveitados e ele é consumido. */
+  schedule?: ScheduledPelada
   teams: { name: string; roster: TeamPlayer[] }[]
   /** Goleiros coringas, sem time. */
   goalkeepers?: TeamPlayer[]
@@ -208,6 +212,16 @@ interface StatsContextValue {
   players: Player[]
   matches: Match[]
   peladas: Pelada[]
+  /** Peladas agendadas, da mais próxima para a mais distante. */
+  schedules: ScheduledPelada[]
+  /** Próxima pelada agendada (a mais próxima ainda não começada), se houver. */
+  nextSchedule: ScheduledPelada | null
+  /** Agenda uma pelada futura. Só admin. Retorna a criada ou null. */
+  addSchedule: (input: ScheduledPeladaInput) => ScheduledPelada | null
+  /** Edita um agendamento. Só admin. */
+  updateSchedule: (id: string, input: ScheduledPeladaInput) => void
+  /** Cancela um agendamento. Só admin. */
+  deleteSchedule: (id: string) => void
   ongoing: OngoingMatch | null
   /** Presença da próxima pelada: confirmado/ausente por jogador (fora do mapa = pendente). */
   attendance: AttendanceMarks
@@ -329,6 +343,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   const [players, setPlayers] = useState<Player[]>([])
   const [matches, setMatches] = useState<Match[]>([])
   const [peladas, setPeladas] = useState<Pelada[]>([])
+  const [schedules, setSchedules] = useState<ScheduledPelada[]>([])
   const [ongoing, setOngoingState] = useState<OngoingMatch | null>(null)
   const [attendance, setAttendanceState] = useState<AttendanceMarks>({})
   const [payments, setPaymentsState] = useState<PaymentMarks>({})
@@ -358,6 +373,8 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   matchesRef.current = matches
   const peladasRef = useRef(peladas)
   peladasRef.current = peladas
+  const schedulesRef = useRef(schedules)
+  schedulesRef.current = schedules
   const starAdjustmentsRef = useRef(starAdjustments)
   starAdjustmentsRef.current = starAdjustments
   // Controle da sincronização: alterações locais ainda não enviadas e ids que
@@ -404,6 +421,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       players: playersRef.current,
       matches: matchesRef.current,
       peladas: peladasRef.current,
+      schedules: schedulesRef.current,
       attendance: attendanceRef.current,
       payments: paymentsRef.current,
       linkedPlayerId: linkedPlayerRef.current,
@@ -500,10 +518,12 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       knownIdsRef.current = result.knownIds
       const hasAbsent = Object.values(snapshot.attendance).includes('absent')
       const hasPaid = Object.keys(snapshot.payments).length > 0
+      const hasSchedules = snapshot.schedules.length > 0
       if (
         (attendanceOnly && snapshotHasData(snapshot)) ||
         (hasAbsent && !result.attendanceStatusSaved) ||
-        (hasPaid && !result.attendancePaidSaved)
+        (hasPaid && !result.attendancePaidSaved) ||
+        (hasSchedules && !result.schedulesSaved)
       ) {
         // Sem a coluna de status no servidor, a ausência fica pendente de
         // migração: guardada neste aparelho, sobe quando o SQL for rodado.
@@ -545,6 +565,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
         : null,
     )
     setPeladas(snapshot.peladas)
+    setSchedules(snapshot.schedules)
     setAttendanceState(snapshot.attendance)
     setPaymentsState(snapshot.payments)
     setAdmin(snapshot.admin)
@@ -580,6 +601,11 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     if (!hydrated) return
     writeJSON(STORAGE_KEYS.peladas, peladas)
   }, [hydrated, peladas])
+
+  useEffect(() => {
+    if (!hydrated) return
+    writeJSON(STORAGE_KEYS.schedules, schedules)
+  }, [hydrated, schedules])
 
   useEffect(() => {
     if (!hydrated) return
@@ -629,7 +655,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!hydrated) return
     schedulePush()
-  }, [hydrated, players, matches, peladas, attendance, payments, starAdjustments, schedulePush])
+  }, [hydrated, players, matches, peladas, schedules, attendance, payments, starAdjustments, schedulePush])
 
   // Sincronização inicial e sessão do admin no modo servidor.
   useEffect(() => {
@@ -645,7 +671,7 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       } | null
       if (meta) {
         syncDirtyRef.current = Boolean(meta.dirty)
-        knownIdsRef.current = meta.knownIds ?? EMPTY_KNOWN_IDS
+        knownIdsRef.current = { ...EMPTY_KNOWN_IDS, ...(meta.knownIds ?? {}) }
       }
     } catch {
       // Meta ilegível: recomeça do zero, sem apagar dado nenhum.
@@ -699,6 +725,8 @@ export function StatsProvider({ children }: { children: ReactNode }) {
         setPlayers(remote.players)
         setMatches(remote.matches)
         setPeladas(remote.peladas)
+        // Servidor ainda sem a tabela de agendamentos: preserva os locais.
+        setSchedules(remote.schedulesAvailable === false ? local.schedules : remote.schedules)
         // Servidor ainda sem a coluna de status: preserva as ausências locais,
         // que ele não conhece, em vez de apagá-las ao abrir o app.
         const mergedAttendance =
@@ -1238,6 +1266,57 @@ export function StatsProvider({ children }: { children: ReactNode }) {
     setOngoing(next)
   }, [])
 
+  const addSchedule = useCallback(
+    (input: ScheduledPeladaInput): ScheduledPelada | null => {
+      if (!isAdminNow()) return null
+      const name = input.name.trim()
+      if (!name || !Number.isFinite(input.startsAt)) return null
+      const schedule: ScheduledPelada = {
+        id: uid(),
+        name,
+        startsAt: input.startsAt,
+        ...(input.location?.trim() ? { location: input.location.trim() } : {}),
+        ...(input.notes?.trim() ? { notes: input.notes.trim() } : {}),
+        createdAt: Date.now(),
+      }
+      setSchedules((prev) => [...prev, schedule].sort((a, b) => a.startsAt - b.startsAt))
+      return schedule
+    },
+    [isAdminNow],
+  )
+
+  const updateSchedule = useCallback(
+    (id: string, input: ScheduledPeladaInput) => {
+      if (!isAdminNow()) return
+      const name = input.name.trim()
+      if (!name || !Number.isFinite(input.startsAt)) return
+      setSchedules((prev) =>
+        prev
+          .map((schedule) =>
+            schedule.id === id
+              ? {
+                  ...schedule,
+                  name,
+                  startsAt: input.startsAt,
+                  location: input.location?.trim() || undefined,
+                  notes: input.notes?.trim() || undefined,
+                }
+              : schedule,
+          )
+          .sort((a, b) => a.startsAt - b.startsAt),
+      )
+    },
+    [isAdminNow],
+  )
+
+  const deleteSchedule = useCallback(
+    (id: string) => {
+      if (!isAdminNow()) return
+      setSchedules((prev) => prev.filter((schedule) => schedule.id !== id))
+    },
+    [isAdminNow],
+  )
+
   const createPelada = useCallback((input: CreatePeladaInput): Pelada | null => {
     const name = input.name.trim()
     if (!name) return null
@@ -1261,10 +1340,21 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       teams,
       ...(input.goalkeepers?.length ? { goalkeepers: input.goalkeepers } : {}),
       ...(input.formation ? { formation: input.formation } : {}),
+      ...(input.schedule
+        ? {
+            scheduledFor: input.schedule.startsAt,
+            ...(input.schedule.location ? { location: input.schedule.location } : {}),
+          }
+        : {}),
       games: [],
       finishedAt: null,
     }
     setPeladas((prev) => [pelada, ...prev])
+    // Pelada criada a partir do agendamento consome o agendamento.
+    if (input.schedule) {
+      const scheduleId = input.schedule.id
+      setSchedules((prev) => prev.filter((schedule) => schedule.id !== scheduleId))
+    }
     return pelada
   }, [])
 
@@ -1554,6 +1644,11 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       players,
       matches,
       peladas,
+      schedules,
+      nextSchedule: schedules[0] ?? null,
+      addSchedule,
+      updateSchedule,
+      deleteSchedule,
       ongoing,
       attendance,
       confirmedIds,
@@ -1627,6 +1722,10 @@ export function StatsProvider({ children }: { children: ReactNode }) {
       players,
       matches,
       peladas,
+      schedules,
+      addSchedule,
+      updateSchedule,
+      deleteSchedule,
       ongoing,
       attendance,
       confirmedIds,
