@@ -3,12 +3,13 @@
 Com o servidor ligado, o app ganha:
 
 - **Dados sincronizados entre aparelhos**: elenco com estrelas, partidas, peladas, histórico, ranking e presença.
+- **Conferência de pagamento na presença**: bolinha verde ao lado do nome para quem já pagou, com contador "X de Y pagaram" e lista de quem confirmou e ainda não pagou. Só admin aprovado marca; é só conferência, sem valor nem cobrança.
 - **Presença com três estados**: confirmado, sem resposta e **ausente** (faltou, marcado pelo admin na hora do jogo; quem está ausente não entra na seleção nem no sorteio, e volta com um toque em "Chegou" se aparecer atrasado).
 - **Login normal** (aba **Login**): qualquer pessoa cria conta com e-mail/senha, vincula o próprio nome do elenco, vê "minhas stats" (jogos, gols, assistências, vitórias, pontos e estrelas) e confirma a própria presença.
 - **Pedir para ser admin**: dois amigos podem pedir na tela **Admin**; o organizador aprova ou recusa ali mesmo. Limite de **3 admins aprovados** no total. Pedido pendente ou recusado não escreve nada.
 - **Leitura pública**: a galera vê tudo sem conta. Login é opção, não barreira.
 
-Papéis, resumindo: **visitante** vê tudo e confirma presença pelo link; **conta normal logada** vê as estatísticas e confirma a própria presença; **admin pendente** aguarda aprovação; **admin aprovado** cadastra/edita jogadores e estrelas, marca ausência e aprova pedidos.
+Papéis, resumindo: **visitante** vê tudo e confirma presença pelo link; **conta normal logada** vê as estatísticas e confirma a própria presença; **admin pendente** aguarda aprovação; **admin aprovado** cadastra/edita jogadores e estrelas, marca ausência, confere quem pagou e aprova pedidos.
 
 Sem configurar nada, o app continua funcionando 100% local neste aparelho, como antes (sem login normal nem pedido de admin, que precisam do servidor). O servidor é opcional e gratuito no plano básico do Supabase.
 
@@ -18,6 +19,7 @@ Sem configurar nada, o app continua funcionando 100% local neste aparelho, como 
    1. `supabase/migracao-ausente.sql` — presença com estado "ausente".
    2. `supabase/migracao-admins.sql` — admins aprovados, pedidos e limite de 3.
    3. `supabase/migracao-login.sql` — login normal e vínculo com o jogador.
+   4. `supabase/migracao-pagamento.sql` — bolinha de quem pagou na presença (só admin marca).
    
    Ou rode `supabase/schema.sql` inteiro de uma vez, que já inclui as três. Tudo é idempotente: pode rodar de novo sem apagar dados.
 2. Publique o site atualizado (suba o código e faça redeploy no Vercel).
@@ -87,7 +89,7 @@ Se você já tinha elenco e histórico salvos no seu celular, eles **sobem para 
 ## Como a sincronização funciona (resumo honesto)
 
 - Ao abrir o app, os dados vêm do servidor. Ao alterar algo, o app envia para o servidor em seguida. Se dois aparelhos editarem ao mesmo tempo, vale o último a salvar.
-- O **jogo em andamento** (ao vivo) continua só no aparelho de quem está registrando. Ao encerrar, a partida entra no histórico e sincroniza.
+- O **jogo em andamento** (ao vivo) sincroniza na tabela `live_match` (migração `supabase/migracao-cronometro.sql`): o cronômetro de 10 minutos guarda os marcos no servidor (iniciado em, pausado, acumulado), corrigidos pelo relógio do servidor, então qualquer aparelho mostra o mesmo tempo restante e fechar o celular não perde o tempo. Só admin aprovado controla o cronômetro e registra o jogo; a galera acompanha. Sem a migração, o jogo ao vivo continua só no aparelho, com os marcos salvos localmente. Ao encerrar, a partida entra no histórico e sincroniza.
 - Se o servidor estiver inacessível (sem internet, por exemplo), o app segue funcionando local e sincroniza depois. Na tela inicial aparece um aviso discreto do estado da sincronização.
 - **Presença por link é confiança entre amigos**: quem tem o link pode confirmar ou desconfirmar qualquer nome do elenco, porque não há como provar quem é quem sem login. Ausência, não: só admin aprovado marca ou desfaz. Conta logada com nome vinculado só confirma a própria presença.
 - **Vínculo do login normal também é confiança**: a pessoa escolhe o próprio nome numa lista. Cada jogador só aceita uma conta; se alguém vincular o nome errado, a pessoa desvincula no site ou o admin desfaz na tabela `profiles` do Supabase.
